@@ -1,7 +1,12 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use fsrs::{
-    ComputeParametersInput, FSRS, FSRSItem, FSRSReview, compute_parameters,
-    evaluate_with_time_series_splits,
+    // dataset::prepare_training_data, // Will be inlined
+    // convertor_tests::anki21_sample_file_converted_to_fsrs, // Will be inlined
+    ComputeParametersInput,
+    DEFAULT_PARAMETERS,
+    FSRS,
+    FSRSItem,
+    FSRSReview,
 };
 // Add necessary imports for inlined code
 use chrono::prelude::*;
@@ -207,7 +212,7 @@ fn load_and_prepare_data() -> Vec<FSRSItem> {
 fn benchmark_evaluate(c: &mut Criterion) {
     let items = load_and_prepare_data();
     // Evaluate uses the FSRS instance's existing parameters.
-    let fsrs = FSRS::default();
+    let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS)).unwrap();
 
     let mut group = c.benchmark_group("parameters");
     group.sample_size(10); // Reduce sample size if benchmarks are too long
@@ -224,6 +229,7 @@ fn benchmark_evaluate(c: &mut Criterion) {
 fn benchmark_evaluate_with_time_series_splits(c: &mut Criterion) {
     let items = load_and_prepare_data();
     // evaluate_with_time_series_splits computes parameters internally for each split.
+    let fsrs = FSRS::new(None).unwrap();
     let input = ComputeParametersInput {
         train_set: items.clone(),
         progress: None,
@@ -236,7 +242,8 @@ fn benchmark_evaluate_with_time_series_splits(c: &mut Criterion) {
 
     group.bench_function("evaluate_with_time_series_splits", |b| {
         b.iter(|| {
-            evaluate_with_time_series_splits(black_box(input.clone()), |_| true).unwrap();
+            fsrs.evaluate_with_time_series_splits(black_box(input.clone()), |_| true)
+                .unwrap();
         })
     });
     group.finish();
@@ -244,6 +251,8 @@ fn benchmark_evaluate_with_time_series_splits(c: &mut Criterion) {
 
 fn benchmark_compute_parameters(c: &mut Criterion) {
     let items = load_and_prepare_data();
+    // compute_parameters computes new parameters, so initial FSRS parameters don't matter.
+    let fsrs = FSRS::new(None).unwrap();
     let input = ComputeParametersInput {
         train_set: items.clone(), // Using the full prepared dataset
         progress: None,
@@ -256,7 +265,7 @@ fn benchmark_compute_parameters(c: &mut Criterion) {
 
     group.bench_function("compute_parameters", |b| {
         b.iter(|| {
-            compute_parameters(black_box(input.clone())).unwrap();
+            fsrs.compute_parameters(black_box(input.clone())).unwrap();
         })
     });
 

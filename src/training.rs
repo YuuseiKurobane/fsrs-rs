@@ -7,16 +7,16 @@ use crate::error::Result;
 use crate::model::{Model, ModelConfig};
 use crate::parameter_clipper::parameter_clipper;
 use crate::parameter_initialization::{initialize_stability_parameters, smooth_and_fill};
-use crate::{DEFAULT_PARAMETERS, FSRSError};
+use crate::{DEFAULT_PARAMETERS, FSRS, FSRSError};
 use burn::backend::Autodiff;
-use burn::backend::ndarray::NdArray;
+use burn::tensor::cast::ToElement;
+
 use burn::lr_scheduler::LrScheduler;
 use burn::module::AutodiffModule;
 use burn::nn::loss::Reduction;
 use burn::optim::Optimizer;
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::backend::Backend;
-use burn::tensor::cast::ToElement;
 use burn::tensor::{Int, Tensor};
 use burn::train::TrainingInterrupter;
 use burn::train::renderer::{MetricState, MetricsRenderer, TrainingProgress};
@@ -25,8 +25,6 @@ use core::marker::PhantomData;
 use log::info;
 
 use std::sync::{Arc, Mutex};
-
-type B = NdArray<f32>;
 
 static PARAMS_STDDEV: [f32; 21] = [
     6.43, 9.66, 17.58, 27.85, 0.57, 0.28, 0.6, 0.12, 0.39, 0.18, 0.33, 0.3, 0.09, 0.16, 0.57, 0.25,
@@ -98,18 +96,18 @@ impl<B: Backend> Model<B> {
 impl<B: AutodiffBackend> Model<B> {
     fn freeze_initial_stability(&self, mut grad: B::Gradients) -> B::Gradients {
         let grad_tensor = self.w.grad(&grad).unwrap();
-        let device = grad_tensor.device();
-        let updated_grad_tensor = grad_tensor.slice_assign([0..4], Tensor::zeros([4], &device));
+        let updated_grad_tensor =
+            grad_tensor.slice_assign([0..4], Tensor::zeros([4], &B::Device::default()));
 
         self.w.grad_remove(&mut grad);
         self.w.grad_replace(&mut grad, updated_grad_tensor);
         grad
     }
 
-    fn freeze_short_term_stability(&self, mut grad: B::Gradients) -> B::Gradients {
+    fn free_short_term_stability(&self, mut grad: B::Gradients) -> B::Gradients {
         let grad_tensor = self.w.grad(&grad).unwrap();
-        let device = grad_tensor.device();
-        let updated_grad_tensor = grad_tensor.slice_assign([17..20], Tensor::zeros([3], &device));
+        let updated_grad_tensor =
+            grad_tensor.slice_assign([17..20], Tensor::zeros([3], &B::Device::default()));
 
         self.w.grad_remove(&mut grad);
         self.w.grad_replace(&mut grad, updated_grad_tensor);
@@ -210,13 +208,13 @@ pub(crate) struct TrainingConfig {
     pub seed: u64,
     #[config(default = 4e-2)]
     pub learning_rate: f64,
-    #[config(default = 1024)]
+    #[config(default = 64)]
     pub max_seq_len: usize,
     #[config(default = 1.0)]
     pub gamma: f64,
 }
 
-pub(crate) fn calculate_average_recall(items: &[FSRSItem]) -> f32 {
+pub fn calculate_average_recall(items: &[FSRSItem]) -> f32 {
     let (total_recall, total_reviews) = items
         .iter()
         .map(|item| item.current())
@@ -253,160 +251,158 @@ impl Default for ComputeParametersInput {
         }
     }
 }
-/// Computes optimized parameters for the FSRS model based on training data.
-///
-/// This function trains the model on the provided dataset and returns optimized parameters.
-///
-/// # Arguments
-/// * `input` - Input parameters including the training dataset and configuration
-///
-/// # Returns
-/// A `Result<Vec<f32>>` containing the optimized parameters
-pub fn compute_parameters(
-    ComputeParametersInput {
-        train_set,
-        progress,
-        enable_short_term,
-        num_relearning_steps,
-        ..
-    }: ComputeParametersInput,
-) -> Result<Vec<f32>> {
-    let finish_progress = || {
-        if let Some(progress) = &progress {
-            // The progress state at completion time may not indicate completion, because:
-            // - If there were fewer than 512 entries, render_train() will have never been called
-            // - One or more of the splits may have ignored later epochs, if accuracy went backwards
-            // Because of this, we need a separate finished flag.
-            progress.lock().unwrap().finished = true;
+
+impl<B: Backend> FSRS<B> {
+    /// Calculate appropriate parameters for the provided review history.
+    pub fn compute_parameters(
+        &self,
+        ComputeParametersInput {
+            train_set,
+            progress,
+            enable_short_term,
+            num_relearning_steps,
+            ..
+        }: ComputeParametersInput,
+    ) -> Result<Vec<f32>> {
+        let finish_progress = || {
+            if let Some(progress) = &progress {
+                // The progress state at completion time may not indicate completion, because:
+                // - If there were fewer than 512 entries, render_train() will have never been called
+                // - One or more of the splits may have ignored later epochs, if accuracy went backwards
+                // Because of this, we need a separate finished flag.
+                progress.lock().unwrap().finished = true;
+            }
+        };
+
+        let (dataset_for_initialization, train_set) = prepare_training_data(train_set);
+        let average_recall = calculate_average_recall(&train_set);
+        if train_set.len() < 8 {
+            finish_progress();
+            return Ok(DEFAULT_PARAMETERS.to_vec());
         }
-    };
 
-    let (dataset_for_initialization, train_set) = prepare_training_data(train_set);
-    let average_recall = calculate_average_recall(&train_set);
-    if train_set.len() < 8 {
-        finish_progress();
-        return Ok(DEFAULT_PARAMETERS.to_vec());
-    }
+        let (initial_stability, initial_rating_count) =
+            initialize_stability_parameters(dataset_for_initialization.clone(), average_recall)
+                .inspect_err(|_e| {
+                    finish_progress();
+                })?;
+        let initialized_parameters: Vec<f32> = initial_stability
+            .into_iter()
+            .chain(DEFAULT_PARAMETERS[4..].iter().copied())
+            .collect();
+        if train_set.len() == dataset_for_initialization.len() || train_set.len() < 64 {
+            finish_progress();
+            return Ok(initialized_parameters);
+        }
+        let config = TrainingConfig::new(
+            ModelConfig {
+                freeze_initial_stability: !enable_short_term,
+                initial_stability: Some(initial_stability),
+                freeze_short_term_stability: !enable_short_term,
+                num_relearning_steps: num_relearning_steps.unwrap_or(1),
+            },
+            AdamConfig::new().with_epsilon(1e-8),
+        );
+        let mut weighted_train_set = recency_weighted_fsrs_items(train_set);
+        weighted_train_set.retain(|item| item.item.reviews.len() <= config.max_seq_len);
 
-    let (initial_stability, initial_rating_count) =
-        initialize_stability_parameters(dataset_for_initialization.clone(), average_recall)
+        if let Some(progress) = &progress {
+            let progress_state = ProgressState {
+                epoch_total: config.num_epochs,
+                items_total: weighted_train_set.len(),
+                epoch: 0,
+                items_processed: 0,
+            };
+            progress.lock().unwrap().splits = vec![progress_state];
+        }
+        let model = train::<Autodiff<B>>(
+            weighted_train_set.clone(),
+            weighted_train_set,
+            &config,
+            self.device(),
+            progress.clone().map(|p| ProgressCollector::new(p, 0)),
+        );
+
+        let optimized_parameters = model
             .inspect_err(|_e| {
                 finish_progress();
-            })?;
-    let initialized_parameters: Vec<f32> = initial_stability
-        .into_iter()
-        .chain(DEFAULT_PARAMETERS[4..].iter().copied())
-        .collect();
-    if train_set.len() == dataset_for_initialization.len() || train_set.len() < 64 {
+            })?
+            .w
+            .val()
+            .to_data()
+            .to_vec()
+            .unwrap();
+
         finish_progress();
-        return Ok(initialized_parameters);
-    }
-    let config = TrainingConfig::new(
-        ModelConfig {
-            freeze_initial_stability: !enable_short_term,
-            initial_stability: Some(initial_stability),
-            freeze_short_term_stability: !enable_short_term,
-            num_relearning_steps: num_relearning_steps.unwrap_or(1),
-        },
-        AdamConfig::new().with_epsilon(1e-8),
-    );
-    let mut weighted_train_set = recency_weighted_fsrs_items(train_set);
-    weighted_train_set.retain(|item| item.item.reviews.len() <= config.max_seq_len);
 
-    if let Some(progress) = &progress {
-        let progress_state = ProgressState {
-            epoch_total: config.num_epochs,
-            items_total: weighted_train_set.len(),
-            epoch: 0,
-            items_processed: 0,
-        };
-        progress.lock().unwrap().splits = vec![progress_state];
-    }
-    let model = train::<Autodiff<B>>(
-        weighted_train_set.clone(),
-        weighted_train_set,
-        &config,
-        progress.clone().map(|p| ProgressCollector::new(p, 0)),
-    );
+        if optimized_parameters
+            .iter()
+            .any(|parameter: &f32| parameter.is_infinite())
+        {
+            return Err(FSRSError::InvalidInput);
+        }
 
-    let optimized_parameters = model
-        .inspect_err(|_e| {
-            finish_progress();
-        })?
-        .w
-        .val()
-        .to_data()
-        .to_vec()
-        .unwrap();
+        let mut optimized_initial_stability = optimized_parameters[0..4]
+            .iter()
+            .enumerate()
+            .map(|(i, &val)| (i as u32 + 1, val))
+            .collect();
+        let clamped_stability =
+            smooth_and_fill(&mut optimized_initial_stability, &initial_rating_count).unwrap();
+        let optimized_parameters = clamped_stability
+            .into_iter()
+            .chain(optimized_parameters[4..].iter().copied())
+            .collect();
 
-    finish_progress();
-
-    if optimized_parameters
-        .iter()
-        .any(|parameter: &f32| parameter.is_infinite())
-    {
-        return Err(FSRSError::InvalidInput);
+        Ok(optimized_parameters)
     }
 
-    let mut optimized_initial_stability = optimized_parameters[0..4]
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| (i as u32 + 1, val))
-        .collect();
-    let clamped_stability =
-        smooth_and_fill(&mut optimized_initial_stability, &initial_rating_count).unwrap();
-    let optimized_parameters = clamped_stability
-        .into_iter()
-        .chain(optimized_parameters[4..].iter().copied())
-        .collect();
-
-    Ok(optimized_parameters)
-}
-
-pub fn benchmark(
-    ComputeParametersInput {
-        train_set,
-        enable_short_term,
-        num_relearning_steps,
-        ..
-    }: ComputeParametersInput,
-) -> Vec<f32> {
-    let average_recall = calculate_average_recall(&train_set);
-    let (dataset_for_initialization, _next_train_set) = train_set
-        .clone()
-        .into_iter()
-        .partition(|item| item.long_term_review_cnt() == 1);
-    let initial_stability =
-        initialize_stability_parameters(dataset_for_initialization, average_recall)
-            .unwrap()
-            .0;
-    let mut config = TrainingConfig::new(
-        ModelConfig {
-            freeze_initial_stability: !enable_short_term,
-            initial_stability: Some(initial_stability),
-            freeze_short_term_stability: !enable_short_term,
-            num_relearning_steps: num_relearning_steps.unwrap_or(1),
-        },
-        AdamConfig::new().with_epsilon(1e-8),
-    );
-    // save RAM and speed up training
-    config.max_seq_len = 64;
-    let mut weighted_train_set = recency_weighted_fsrs_items(train_set);
-    weighted_train_set.retain(|item| item.item.reviews.len() <= config.max_seq_len);
-    let model = train::<Autodiff<B>>(
-        weighted_train_set.clone(),
-        weighted_train_set,
-        &config,
-        None,
-    );
-    let parameters: Vec<f32> = model.unwrap().w.val().to_data().to_vec::<f32>().unwrap();
-    parameters
+    pub fn benchmark(
+        &self,
+        ComputeParametersInput {
+            train_set,
+            enable_short_term,
+            num_relearning_steps,
+            ..
+        }: ComputeParametersInput,
+    ) -> Vec<f32> {
+        let average_recall = calculate_average_recall(&train_set);
+        let (dataset_for_initialization, _next_train_set) = train_set
+            .clone()
+            .into_iter()
+            .partition(|item| item.long_term_review_cnt() == 1);
+        let initial_stability =
+            initialize_stability_parameters(dataset_for_initialization, average_recall)
+                .unwrap()
+                .0;
+        let config = TrainingConfig::new(
+            ModelConfig {
+                freeze_initial_stability: !enable_short_term,
+                initial_stability: Some(initial_stability),
+                freeze_short_term_stability: !enable_short_term,
+                num_relearning_steps: num_relearning_steps.unwrap_or(1),
+            },
+            AdamConfig::new().with_epsilon(1e-8),
+        );
+        let mut weighted_train_set = recency_weighted_fsrs_items(train_set);
+        weighted_train_set.retain(|item| item.item.reviews.len() <= config.max_seq_len);
+        let model = train::<Autodiff<B>>(
+            weighted_train_set.clone(),
+            weighted_train_set,
+            &config,
+            self.device(),
+            None,
+        );
+        let parameters: Vec<f32> = model.unwrap().w.val().to_data().to_vec::<f32>().unwrap();
+        parameters
+    }
 }
 
 fn train<B: AutodiffBackend>(
     train_set: Vec<WeightedFSRSItem>,
     test_set: Vec<WeightedFSRSItem>,
     config: &TrainingConfig,
+    device: B::Device,
     progress: Option<ProgressCollector>,
 ) -> Result<Model<B>> {
     B::seed(config.seed);
@@ -414,13 +410,17 @@ fn train<B: AutodiffBackend>(
     // Training data
     let total_size = train_set.len();
     let iterations = (total_size / config.batch_size + 1) * config.num_epochs;
-    let batch_dataset =
-        BatchTensorDataset::<B>::new(FSRSDataset::from(train_set), config.batch_size);
+    let batch_dataset = BatchTensorDataset::<B>::new(
+        FSRSDataset::from(train_set),
+        config.batch_size,
+        device.clone(),
+    );
     let dataloader_train = ShuffleDataLoader::new(batch_dataset, config.seed);
 
     let batch_dataset = BatchTensorDataset::<B::InnerBackend>::new(
         FSRSDataset::from(test_set.clone()),
         config.batch_size,
+        device.clone(),
     );
     let dataloader_valid = ShuffleDataLoader::new(batch_dataset, config.seed);
 
@@ -436,7 +436,7 @@ fn train<B: AutodiffBackend>(
 
     let mut model: Model<B> = config.model.init();
     let init_w = model.w.val();
-    let params_stddev = Tensor::from_floats(PARAMS_STDDEV, &model.w.device());
+    let params_stddev = Tensor::from_floats(PARAMS_STDDEV, &device);
     let mut optim = config.optimizer.init::<B, Model<B>>();
 
     let mut best_loss = f64::INFINITY;
@@ -469,7 +469,7 @@ fn train<B: AutodiffBackend>(
                 gradients = model.freeze_initial_stability(gradients);
             }
             if config.model.freeze_short_term_stability {
-                gradients = model.freeze_short_term_stability(gradients);
+                gradients = model.free_short_term_stability(gradients);
             }
             let grads = GradientsParams::from_grads(gradients, &model);
             model = optim.step(lr, model, grads);
@@ -562,7 +562,6 @@ mod tests {
     use crate::convertor_tests::anki21_sample_file_converted_to_fsrs;
     use crate::convertor_tests::data_from_csv;
     use crate::dataset::FSRSBatch;
-    use crate::model::FSRS;
     use crate::test_helpers::TestHelper;
     use burn::backend::NdArray;
     use log::LevelFilter;
@@ -623,7 +622,7 @@ mod tests {
             Reduction::Sum,
         );
 
-        assert_eq!(loss.clone().into_scalar().to_f32(), 4.0466027);
+        assert_eq!(loss.clone().into_scalar().to_f32(), 4.047898);
         let gradients = loss.backward();
 
         let w_grad = model.w.grad(&gradients).unwrap();
@@ -631,25 +630,25 @@ mod tests {
         w_grad.to_data().to_vec::<f32>().unwrap().assert_approx_eq([
             -0.095688485,
             -0.0051607806,
-            -0.0012249565,
+            -0.00080300873,
             0.007462064,
-            0.03650761,
-            -0.082112335,
-            0.0593964,
-            -2.1474836,
-            0.57626534,
-            -2.8751316,
-            0.7154875,
+            0.03677408,
+            -0.084962785,
+            0.059571628,
+            -2.1566951,
+            0.5738574,
+            -2.8749206,
+            0.7123072,
             -0.028993709,
             0.0099172965,
             -0.2189217,
             -0.0017800558,
             -0.089381434,
             0.299141,
-            0.068104014,
-            -0.011605468,
-            -0.25398168,
-            0.27700496,
+            0.0708902,
+            -0.01219162,
+            -0.25424173,
+            0.27452517,
         ]);
 
         let config =
@@ -695,7 +694,7 @@ mod tests {
 
         let penalty =
             model.l2_regularization(init_w.clone(), params_stddev.clone(), 512, 1000, 2.0);
-        assert_eq!(penalty.clone().into_scalar().to_f32(), 0.67711145);
+        assert_eq!(penalty.clone().into_scalar().to_f32(), 0.6771115);
 
         let gradients = penalty.backward();
         let w_grad = model.w.grad(&gradients).unwrap();
@@ -759,7 +758,7 @@ mod tests {
             item.weights,
             Reduction::Sum,
         );
-        assert_eq!(loss.clone().into_scalar().to_f32(), 3.767796);
+        assert_eq!(loss.clone().into_scalar().to_f32(), 3.76888);
         let gradients = loss.backward();
         let w_grad = model.w.grad(&gradients).unwrap();
         w_grad
@@ -770,25 +769,25 @@ mod tests {
             .assert_approx_eq([
                 -0.040530164,
                 -0.0041278866,
-                -0.0010157757,
+                -0.0006833144,
                 0.007239434,
-                0.009321215,
-                -0.120117955,
-                0.039143264,
-                -0.8628009,
-                0.5794302,
-                -2.5713828,
-                0.7669307,
+                0.009416521,
+                -0.12156768,
+                0.039193563,
+                -0.86553144,
+                0.57743585,
+                -2.571437,
+                0.76415884,
                 -0.024242667,
                 0.0,
                 -0.16912507,
                 -0.0017008218,
                 -0.061857328,
                 0.28093633,
-                0.064058185,
-                0.0063592787,
-                -0.1903223,
-                0.6257775,
+                0.06636292,
+                0.0057900245,
+                -0.19041246,
+                0.6214733,
             ]);
         let grads = GradientsParams::from_grads(gradients, &model);
         model = optim.step(lr, model, grads);
@@ -804,14 +803,14 @@ mod tests {
             .to_vec::<f32>()
             .unwrap()
             .assert_approx_eq([
-                0.2882918, 1.3726242, 2.3861322, 8.215636, 6.339965, 0.9130969, 2.940639,
-                0.07696985, 1.7921946, 0.2464217, 0.71595186, 1.5631561, 0.001, 0.34230903,
-                1.7282416, 0.68038, 1.7929853, 0.46258268, 0.14039303, 0.14509967, 0.1,
+                0.2882918, 1.3726242, 2.3862023, 8.215636, 6.339949, 0.9131501, 2.940647,
+                0.07696302, 1.7921939, 0.2464219, 0.71595156, 1.5631561, 0.001, 0.34230903,
+                1.7282416, 0.68038, 1.7929853, 0.46259063, 0.1426339, 0.14509763, 0.1,
             ]);
     }
 
     #[test]
-    fn test_training() {
+    fn training() {
         if std::env::var("SKIP_TRAINING").is_ok() {
             println!("Skipping test in CI");
             return;
@@ -850,17 +849,19 @@ mod tests {
                     }
                 });
 
-                let parameters = compute_parameters(ComputeParametersInput {
-                    train_set: items.clone(),
-                    progress: progress2,
-                    enable_short_term,
-                    num_relearning_steps: None,
-                })
-                .unwrap();
+                let fsrs = FSRS::new(Some(&[])).unwrap();
+                let parameters = fsrs
+                    .compute_parameters(ComputeParametersInput {
+                        train_set: items.clone(),
+                        progress: progress2,
+                        enable_short_term,
+                        num_relearning_steps: None,
+                    })
+                    .unwrap();
                 dbg!(&parameters);
 
                 // evaluate
-                let model = FSRS::new(&parameters).unwrap();
+                let model = FSRS::new(Some(&parameters)).unwrap();
                 let metrics = model.evaluate(items.clone(), |_| true).unwrap();
                 dbg!(&metrics);
             }

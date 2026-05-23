@@ -1,7 +1,8 @@
-use crate::DEFAULT_PARAMETERS;
+use crate::FSRS;
 use crate::error::{FSRSError, Result};
 use crate::inference::{ItemProgress, Parameters};
 use crate::model::check_and_fill_parameters;
+use burn::tensor::backend::Backend;
 use itertools::{Itertools, izip};
 use ndarray::{Array1, Array2, Array3};
 use priority_queue::PriorityQueue;
@@ -13,8 +14,7 @@ use rayon::iter::IntoParallelIterator;
 use rayon::iter::ParallelIterator;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::ops::Deref;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct SimulationResult {
@@ -42,29 +42,21 @@ pub(crate) const S_MIN: f32 = 0.001;
 pub(crate) const S_MAX: f32 = 36500.0;
 pub(crate) const D_MIN: f32 = 1.0;
 pub(crate) const D_MAX: f32 = 10.0;
-pub(crate) const R_MIN: f32 = 0.70;
-pub(crate) const R_MAX: f32 = 0.95;
-pub(crate) const RATINGS: [usize; 4] = [1, 2, 3, 4];
-pub(crate) const LEARNING: usize = 0;
-pub(crate) const REVIEW: usize = 1;
-pub(crate) const RELEARNING: usize = 2;
-pub(crate) const MAX_STEPS: usize = 5;
+const R_MIN: f32 = 0.70;
+const R_MAX: f32 = 0.95;
+const RATINGS: [usize; 4] = [1, 2, 3, 4];
+const LEARNING: usize = 0;
+const REVIEW: usize = 1;
+const RELEARNING: usize = 2;
+const MAX_STEPS: usize = 5;
 
 /// Function type for post scheduling operations that takes interval, maximum interval,
 /// current day index, due counts per day, and a random number generator,
 /// and returns a new interval.
 #[allow(clippy::type_complexity)]
 pub struct PostSchedulingFn(
-    Arc<dyn Fn(&Card, f32, usize, &[usize], &mut StdRng) -> f32 + Sync + Send>,
+    pub Arc<dyn Fn(&Card, f32, usize, &[usize], &mut StdRng) -> f32 + Sync + Send>,
 );
-
-impl Deref for PostSchedulingFn {
-    type Target = dyn Fn(&Card, f32, usize, &[usize], &mut StdRng) -> f32 + Sync + Send;
-
-    fn deref(&self) -> &Self::Target {
-        &*self.0
-    }
-}
 
 impl PartialEq for PostSchedulingFn {
     fn eq(&self, _: &Self) -> bool {
@@ -82,19 +74,11 @@ impl std::fmt::Debug for PostSchedulingFn {
 /// and returns a priority value (lower value means higher priority)
 #[derive(Clone)]
 #[allow(clippy::type_complexity)]
-pub struct ReviewPriorityFn(Arc<dyn Fn(&Card) -> i32 + Sync + Send>);
+pub struct ReviewPriorityFn(pub Arc<dyn Fn(&Card, &Parameters) -> i32 + Sync + Send>);
 
 impl PartialEq for ReviewPriorityFn {
     fn eq(&self, _: &Self) -> bool {
         true
-    }
-}
-
-impl Deref for ReviewPriorityFn {
-    type Target = dyn Fn(&Card) -> i32 + Sync + Send;
-
-    fn deref(&self) -> &Self::Target {
-        &*self.0
     }
 }
 
@@ -106,20 +90,12 @@ impl std::fmt::Debug for ReviewPriorityFn {
 
 impl Default for ReviewPriorityFn {
     fn default() -> Self {
-        Self(Arc::new(|card| (card.difficulty * 100.0) as i32))
+        Self(Arc::new(|card, _w| (card.difficulty * 100.0) as i32))
     }
 }
 
 #[allow(clippy::type_complexity)]
-pub struct CMRRTargetFn(Arc<dyn Fn(&SimulationResult, &[f32]) -> f32 + Sync + Send>);
-
-impl Deref for CMRRTargetFn {
-    type Target = dyn Fn(&SimulationResult, &[f32]) -> f32 + Sync + Send;
-
-    fn deref(&self) -> &Self::Target {
-        &*self.0
-    }
-}
+pub struct CMRRTargetFn(pub Arc<dyn Fn(&SimulationResult, &[f32]) -> f32 + Sync + Send>);
 
 impl std::fmt::Debug for CMRRTargetFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -586,21 +562,16 @@ pub fn expected_workload(
     Ok(workload)
 }
 
-/// Evaluate expected workload when there are already in-flight cards.
-///
-/// Note: per-card parameters in `existing_cards` are ignored. This function always
-/// uses the provided global `parameters` slice.
 pub fn expected_workload_with_existing_cards(
     parameters: &Parameters,
     desired_retention: f32,
     config: &SimulatorConfig,
     existing_cards: &[Card],
 ) -> Result<f32> {
-    let w = check_and_fill_parameters(parameters)?;
+    let w = &check_and_fill_parameters(parameters)?;
     let mut estimator = WorkloadEstimator::new(config);
-    estimator.precompute_cost_matrix(desired_retention, &w);
+    estimator.precompute_cost_matrix(desired_retention, w);
     let mut cards = existing_cards.to_vec();
-    let w = Arc::new(w);
 
     if config.learn_limit > 0 {
         let init_ratings = (0..(config.deck_size - cards.len())).map(|i| Card {
@@ -611,8 +582,6 @@ pub fn expected_workload_with_existing_cards(
             due: (i / config.learn_limit) as f32,
             interval: f32::NEG_INFINITY,
             lapses: 0,
-            desired_retention,
-            parameters: w.clone(),
         });
 
         cards.extend(init_ratings);
@@ -621,9 +590,9 @@ pub fn expected_workload_with_existing_cards(
         .iter()
         .map(|card| {
             if card.stability > 1e-9 {
-                estimator.evaluate_in_flight_card_cost(card, &w)
+                estimator.evaluate_in_flight_card_cost(card, w)
             } else {
-                estimator.evaluate_new_card_cost(&w, &config.first_rating_prob, card.due as usize)
+                estimator.evaluate_new_card_cost(w, &config.first_rating_prob, card.due as usize)
             }
         })
         .sum();
@@ -641,9 +610,6 @@ pub struct Card {
     pub due: f32,
     pub interval: f32,
     pub lapses: u32,
-    pub desired_retention: f32,
-    // check_and_fill_parameters needs to be called manually on the parameters provided to the card.
-    pub parameters: Arc<Vec<f32>>,
 }
 
 impl Card {
@@ -651,34 +617,16 @@ impl Card {
         power_forgetting_curve(w, t, self.stability)
     }
 
-    pub fn retention_on(&self, date: f32) -> f32 {
-        self.power_forgetting_curve(&self.parameters, date - self.last_date)
+    pub fn retention_on(&self, w: &[f32], date: f32) -> f32 {
+        self.power_forgetting_curve(w, date - self.last_date)
     }
 
-    pub fn retrievability(&self) -> f32 {
-        self.retention_on(self.due)
+    pub fn retrievability(&self, w: &[f32]) -> f32 {
+        self.retention_on(w, self.due)
     }
 
     pub fn scheduled_due(&self) -> f32 {
         self.last_date + self.interval
-    }
-}
-
-impl Default for Card {
-    fn default() -> Self {
-        static DEFAULT_PARAMETERS_ARC: LazyLock<Arc<Vec<f32>>> =
-            LazyLock::new(|| Arc::new(DEFAULT_PARAMETERS.to_vec()));
-        Self {
-            id: 0,
-            difficulty: f32::NEG_INFINITY,
-            stability: f32::NEG_INFINITY,
-            last_date: f32::NEG_INFINITY,
-            due: f32::NEG_INFINITY,
-            interval: f32::NEG_INFINITY,
-            lapses: 0,
-            desired_retention: 0.9,
-            parameters: DEFAULT_PARAMETERS_ARC.clone(),
-        }
     }
 }
 
@@ -689,7 +637,7 @@ pub fn simulate(
     seed: Option<u64>,
     existing_cards: Option<Vec<Card>>,
 ) -> Result<SimulationResult, FSRSError> {
-    let w = Arc::new(check_and_fill_parameters(w)?);
+    let w = &check_and_fill_parameters(w)?;
     if config.deck_size == 0 {
         return Err(FSRSError::InvalidDeckSize);
     }
@@ -753,8 +701,6 @@ pub fn simulate(
             due: (i / config.learn_limit) as f32,
             interval: f32::NEG_INFINITY,
             lapses: 0,
-            desired_retention,
-            parameters: w.clone(),
         });
 
         cards.extend(init_ratings);
@@ -765,8 +711,13 @@ pub fn simulate(
 
     let review_priority_fn = config.review_priority_fn.clone().unwrap_or_default();
 
-    fn card_priority(card: &Card, learn: bool, cb: &ReviewPriorityFn) -> Reverse<(i32, bool, i32)> {
-        let priority = cb(card);
+    fn card_priority(
+        card: &Card,
+        learn: bool,
+        w: &Parameters,
+        ReviewPriorityFn(cb): &ReviewPriorityFn,
+    ) -> Reverse<(i32, bool, i32)> {
+        let priority = cb(card, w);
         // high priority for early due, review, custom priority
         Reverse((card.due as i32, learn, priority))
     }
@@ -777,6 +728,7 @@ pub fn simulate(
             card_priority(
                 card,
                 card.last_date == f32::NEG_INFINITY,
+                w,
                 &review_priority_fn,
             ),
         );
@@ -803,7 +755,7 @@ pub fn simulate(
                     .skip(last_date_index)
                     .take(delta_t)
                 {
-                    *day += card.retention_on(i as f32);
+                    *day += card.retention_on(w, i as f32);
                 }
             }
             card_priorities.pop();
@@ -831,7 +783,7 @@ pub fn simulate(
             card.due = day_index as f32 + 1.0;
             card_priorities.change_priority(
                 &card_index,
-                card_priority(card, is_learn, &review_priority_fn),
+                card_priority(card, is_learn, w, &review_priority_fn),
             );
             continue;
         }
@@ -841,10 +793,10 @@ pub fn simulate(
             // For learning cards
             // Initialize stability and difficulty for new cards
             let init_rating = first_rating_choices[first_rating_dist.sample(&mut rng)];
-            let init_stability = init_s(&card.parameters, init_rating);
-            let init_difficulty = init_d(&card.parameters, init_rating).clamp(D_MIN, D_MAX);
+            let init_stability = init_s(w, init_rating);
+            let init_difficulty = init_d(w, init_rating).clamp(D_MIN, D_MAX);
             let (new_s, new_d, cost) = memory_state_short_term(
-                &card.parameters,
+                w,
                 init_stability,
                 init_difficulty,
                 Some(init_rating),
@@ -868,7 +820,7 @@ pub fn simulate(
             let last_stability = card.stability;
 
             // Calculate retrievability for entries where has_learned is true
-            let retrievability = card.retrievability();
+            let retrievability = card.retrievability(w);
 
             // Create 'forget' mask
             let forget = !rng.random_bool(retrievability as f64);
@@ -886,15 +838,11 @@ pub fn simulate(
             //dbg!(&card, &rating);
 
             let (new_s, new_d, cost) = if forget {
-                let post_lapse_stability = stability_after_failure(
-                    &card.parameters,
-                    last_stability,
-                    retrievability,
-                    card.difficulty,
-                );
-                let post_lapse_difficulty = next_d(&card.parameters, card.difficulty, rating);
+                let post_lapse_stability =
+                    stability_after_failure(w, last_stability, retrievability, card.difficulty);
+                let post_lapse_difficulty = next_d(w, card.difficulty, rating);
                 let (new_s, new_d, cost) = memory_state_short_term(
-                    &card.parameters,
+                    w,
                     post_lapse_stability,
                     post_lapse_difficulty,
                     None,
@@ -911,13 +859,13 @@ pub fn simulate(
             } else {
                 (
                     stability_after_success(
-                        &card.parameters,
+                        w,
                         last_stability,
                         retrievability,
                         card.difficulty,
                         rating,
                     ),
-                    next_d(&card.parameters, card.difficulty, rating),
+                    next_d(w, card.difficulty, rating),
                     config.state_rating_costs[REVIEW][rating - 1],
                 )
             };
@@ -933,14 +881,14 @@ pub fn simulate(
                 .take(day_index)
                 .skip(last_date_index)
             {
-                *day += card.retention_on(i as f32);
+                *day += card.retention_on(w, i as f32);
             }
 
             card.stability = new_s;
             card.difficulty = new_d;
         }
 
-        let mut ivl = next_interval(&card.parameters, card.stability, card.desired_retention)
+        let mut ivl = next_interval(w, card.stability, desired_retention)
             .round()
             .clamp(1.0, config.max_ivl);
 
@@ -948,7 +896,7 @@ pub fn simulate(
         card.interval = ivl;
         card.due = day_index as f32 + ivl;
 
-        if let Some(cb) = &config.post_scheduling_fn {
+        if let Some(PostSchedulingFn(cb)) = &config.post_scheduling_fn {
             ivl = cb(card, config.max_ivl, day_index, &due_cnt_per_day, &mut rng);
             card.interval = ivl;
             card.due = day_index as f32 + ivl;
@@ -958,8 +906,10 @@ pub fn simulate(
             due_cnt_per_day[card.due as usize] += 1;
         }
 
-        card_priorities
-            .change_priority(&card_index, card_priority(card, false, &review_priority_fn));
+        card_priorities.change_priority(
+            &card_index,
+            card_priority(card, false, w, &review_priority_fn),
+        );
     }
 
     /*dbg!((
@@ -987,7 +937,7 @@ fn sample<F>(
     n: usize,
     progress: &mut F,
     cards: &Option<Vec<Card>>,
-    target: &CMRRTargetFn,
+    CMRRTargetFn(target): &CMRRTargetFn,
 ) -> Result<f32, FSRSError>
 where
     F: FnMut() -> bool,
@@ -1012,180 +962,182 @@ where
     results.map(|v| v.iter().sum::<f32>() / n as f32)
 }
 
-/// For the given simulator parameters and parameters, determine the suggested `desired_retention`
-/// value.
-pub fn optimal_retention<F>(
-    config: &SimulatorConfig,
-    parameters: &Parameters,
-    mut progress: F,
-    cards: Option<Vec<Card>>,
-    target: Option<CMRRTargetFn>,
-) -> Result<f32>
-where
-    F: FnMut(ItemProgress) -> bool + Send,
-{
-    let mut progress_info = ItemProgress {
-        current: 0,
-        // not provided for this method
-        total: 0,
-    };
-    let inc_progress = move || {
-        progress_info.current += 1;
-        progress(progress_info)
-    };
+impl<B: Backend> FSRS<B> {
+    /// For the given simulator parameters and parameters, determine the suggested `desired_retention`
+    /// value.
+    pub fn optimal_retention<F>(
+        &self,
+        config: &SimulatorConfig,
+        parameters: &Parameters,
+        mut progress: F,
+        cards: Option<Vec<Card>>,
+        target: Option<CMRRTargetFn>,
+    ) -> Result<f32>
+    where
+        F: FnMut(ItemProgress) -> bool + Send,
+    {
+        let mut progress_info = ItemProgress {
+            current: 0,
+            // not provided for this method
+            total: 0,
+        };
+        let inc_progress = move || {
+            progress_info.current += 1;
+            progress(progress_info)
+        };
 
-    brent(
-        config,
-        parameters,
-        cards,
-        inc_progress,
-        target.unwrap_or_default(),
-    )
-}
-
-/// https://argmin-rs.github.io/argmin/argmin/solver/brent/index.html
-/// https://github.com/scipy/scipy/blob/5e4a5e3785f79dd4e8930eed883da89958860db2/scipy/optimize/_optimize.py#L2446
-fn brent<F>(
-    config: &SimulatorConfig,
-    parameters: &Parameters,
-    cards: Option<Vec<Card>>,
-    mut progress: F,
-    target: CMRRTargetFn,
-) -> Result<f32, FSRSError>
-where
-    F: FnMut() -> bool,
-{
-    let mintol = 1e-10;
-    let cg = 0.381_966;
-    let maxiter = 64;
-    let tol = 0.01f32;
-    let parameters = check_and_fill_parameters(parameters)?;
-
-    let default_sample_size = 16.0;
-    let sample_size = match config.learn_span {
-        ..=30 => 180,
-        31..365 => {
-            let (a1, a2, a3) = (8.20e-7, 2.41e-3, 1.30e-2);
-            let factor = (config.learn_span as f32)
-                .powf(2.0)
-                .mul_add(a1, config.learn_span as f32 * a2 + a3);
-            (default_sample_size / factor).round() as usize
-        }
-        365.. => default_sample_size as usize,
-    };
-
-    let (xb, fb) = (
-        R_MIN,
-        sample(
+        Self::brent(
             config,
-            &parameters,
-            R_MIN,
-            sample_size,
-            &mut progress,
-            &cards,
-            &target,
-        )?,
-    );
-    let (mut x, mut v, mut w) = (xb, xb, xb);
-    let (mut fx, mut fv, mut fw) = (fb, fb, fb);
-    let (mut a, mut b) = (R_MIN, R_MAX);
-    let mut deltax: f32 = 0.0;
-    let mut iter = 0;
-    let mut rat = 0.0;
-    let mut u;
+            parameters,
+            cards,
+            inc_progress,
+            target.unwrap_or_default(),
+        )
+    }
+    /// https://argmin-rs.github.io/argmin/argmin/solver/brent/index.html
+    /// https://github.com/scipy/scipy/blob/5e4a5e3785f79dd4e8930eed883da89958860db2/scipy/optimize/_optimize.py#L2446
+    fn brent<F>(
+        config: &SimulatorConfig,
+        parameters: &Parameters,
+        cards: Option<Vec<Card>>,
+        mut progress: F,
+        target: CMRRTargetFn,
+    ) -> Result<f32, FSRSError>
+    where
+        F: FnMut() -> bool,
+    {
+        let mintol = 1e-10;
+        let cg = 0.381_966;
+        let maxiter = 64;
+        let tol = 0.01f32;
+        let parameters = check_and_fill_parameters(parameters)?;
 
-    while iter < maxiter {
-        let tol1 = tol.mul_add(x.abs(), mintol);
-        let tol2 = 2.0 * tol1;
-        let xmid = 0.5 * (a + b);
-        // check for convergence
-        if (x - xmid).abs() < 0.5f32.mul_add(-(b - a), tol2) {
-            break;
-        }
-        if deltax.abs() <= tol1 {
-            // do a golden section step
-            deltax = if x >= xmid { a } else { b } - x;
-            rat = cg * deltax;
-        } else {
-            // do a parabolic step
-            let tmp1 = (x - w) * (fx - fv);
-            let mut tmp2 = (x - v) * (fx - fw);
-            let mut p = (x - v).mul_add(tmp2, -(x - w) * tmp1);
-            tmp2 = 2.0 * (tmp2 - tmp1);
-            if tmp2 > 0.0 {
-                p = -p;
+        let default_sample_size = 16.0;
+        let sample_size = match config.learn_span {
+            ..=30 => 180,
+            31..365 => {
+                let (a1, a2, a3) = (8.20e-7, 2.41e-3, 1.30e-2);
+                let factor = (config.learn_span as f32)
+                    .powf(2.0)
+                    .mul_add(a1, config.learn_span as f32 * a2 + a3);
+                (default_sample_size / factor).round() as usize
             }
-            tmp2 = tmp2.abs();
-            let deltax_tmp = deltax;
-            deltax = rat;
-            // check parabolic fit
-            if (p > tmp2 * (a - x))
-                && (p < tmp2 * (b - x))
-                && (p.abs() < (0.5 * tmp2 * deltax_tmp).abs())
-            {
-                // if parabolic step is useful
-                rat = p / tmp2;
-                u = x + rat;
-                if (u - a) < tol2 || (b - u) < tol2 {
-                    rat = if xmid - x >= 0.0 { tol1 } else { -tol1 };
-                }
-            } else {
-                // if it's not do a golden section step
+            365.. => default_sample_size as usize,
+        };
+
+        let (xb, fb) = (
+            R_MIN,
+            sample(
+                config,
+                &parameters,
+                R_MIN,
+                sample_size,
+                &mut progress,
+                &cards,
+                &target,
+            )?,
+        );
+        let (mut x, mut v, mut w) = (xb, xb, xb);
+        let (mut fx, mut fv, mut fw) = (fb, fb, fb);
+        let (mut a, mut b) = (R_MIN, R_MAX);
+        let mut deltax: f32 = 0.0;
+        let mut iter = 0;
+        let mut rat = 0.0;
+        let mut u;
+
+        while iter < maxiter {
+            let tol1 = tol.mul_add(x.abs(), mintol);
+            let tol2 = 2.0 * tol1;
+            let xmid = 0.5 * (a + b);
+            // check for convergence
+            if (x - xmid).abs() < 0.5f32.mul_add(-(b - a), tol2) {
+                break;
+            }
+            if deltax.abs() <= tol1 {
+                // do a golden section step
                 deltax = if x >= xmid { a } else { b } - x;
                 rat = cg * deltax;
-            }
-        }
-        // update by at least tol1
-        u = x + if rat.abs() < tol1 {
-            tol1 * if rat >= 0.0 { 1.0 } else { -1.0 }
-        } else {
-            rat
-        };
-        // calculate new output value
-        let fu = sample(
-            config,
-            &parameters,
-            u,
-            sample_size,
-            &mut progress,
-            &cards,
-            &target,
-        )?;
-
-        // if it's bigger than current
-        if fu > fx {
-            if u < x {
-                a = u;
             } else {
-                b = u;
+                // do a parabolic step
+                let tmp1 = (x - w) * (fx - fv);
+                let mut tmp2 = (x - v) * (fx - fw);
+                let mut p = (x - v).mul_add(tmp2, -(x - w) * tmp1);
+                tmp2 = 2.0 * (tmp2 - tmp1);
+                if tmp2 > 0.0 {
+                    p = -p;
+                }
+                tmp2 = tmp2.abs();
+                let deltax_tmp = deltax;
+                deltax = rat;
+                // check parabolic fit
+                if (p > tmp2 * (a - x))
+                    && (p < tmp2 * (b - x))
+                    && (p.abs() < (0.5 * tmp2 * deltax_tmp).abs())
+                {
+                    // if parabolic step is useful
+                    rat = p / tmp2;
+                    u = x + rat;
+                    if (u - a) < tol2 || (b - u) < tol2 {
+                        rat = if xmid - x >= 0.0 { tol1 } else { -tol1 };
+                    }
+                } else {
+                    // if it's not do a golden section step
+                    deltax = if x >= xmid { a } else { b } - x;
+                    rat = cg * deltax;
+                }
             }
-            if fu <= fw || w == x {
-                (v, w) = (w, u);
-                (fv, fw) = (fw, fu);
-            } else if fu <= fv || v == x || v == w {
-                v = u;
-                fv = fu;
-            }
-        } else {
-            // if it's smaller than current
-            if u >= x {
-                a = x;
+            // update by at least tol1
+            u = x + if rat.abs() < tol1 {
+                tol1 * if rat >= 0.0 { 1.0 } else { -1.0 }
             } else {
-                b = x;
-            }
-            (v, w, x) = (w, x, u);
-            (fv, fw, fx) = (fw, fx, fu);
-        }
-        iter += 1;
-    }
-    let xmin = x;
-    let success = iter < maxiter && (R_MIN..=R_MAX).contains(&xmin);
-    // dbg!(iter);
+                rat
+            };
+            // calculate new output value
+            let fu = sample(
+                config,
+                &parameters,
+                u,
+                sample_size,
+                &mut progress,
+                &cards,
+                &target,
+            )?;
 
-    if success {
-        Ok(xmin)
-    } else {
-        Err(FSRSError::OptimalNotFound)
+            // if it's bigger than current
+            if fu > fx {
+                if u < x {
+                    a = u;
+                } else {
+                    b = u;
+                }
+                if fu <= fw || w == x {
+                    (v, w) = (w, u);
+                    (fv, fw) = (fw, fu);
+                } else if fu <= fv || v == x || v == w {
+                    v = u;
+                    fv = fu;
+                }
+            } else {
+                // if it's smaller than current
+                if u >= x {
+                    a = x;
+                } else {
+                    b = x;
+                }
+                (v, w, x) = (w, x, u);
+                (fv, fw, fx) = (fw, fx, fu);
+            }
+            iter += 1;
+        }
+        let xmin = x;
+        let success = iter < maxiter && (R_MIN..=R_MAX).contains(&xmin);
+        // dbg!(iter);
+
+        if success {
+            Ok(xmin)
+        } else {
+            Err(FSRSError::OptimalNotFound)
+        }
     }
 }
 
@@ -1564,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulator_memorization() -> Result<()> {
+    fn simulator_memorization() -> Result<()> {
         let config = SimulatorConfig::default();
         let SimulationResult {
             memorized_cnt_per_day,
@@ -1578,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulator_learn_review_costs() -> Result<()> {
+    fn simulator_learn_review_costs() -> Result<()> {
         let config = SimulatorConfig {
             deck_size: 1,
             learn_span: 1,
@@ -1589,12 +1541,13 @@ mod tests {
         };
 
         let cards = vec![Card {
+            id: 0,
             difficulty: 5.0,
             stability: 5.0,
             last_date: -5.0,
             due: 0.0,
             interval: 5.0,
-            ..Default::default()
+            lapses: 0,
         }];
 
         let SimulationResult {
@@ -1612,7 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn test_changing_learn_span_should_get_same_review_cnt_per_day() -> Result<()> {
+    fn changing_learn_span_should_get_same_review_cnt_per_day() -> Result<()> {
         const LOWER: usize = 365;
         const DECK_SIZE: usize = 1000;
         const LEARN_LIMIT: usize = 10;
@@ -1648,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_existing_cards() -> Result<()> {
+    fn simulate_with_existing_cards() -> Result<()> {
         let config = SimulatorConfig {
             learn_span: 30,
             learn_limit: 60,
@@ -1658,36 +1611,40 @@ mod tests {
         };
         let cards = vec![
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 5.0,
                 last_date: -5.0,
                 due: 0.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 2.0,
                 last_date: -2.0,
                 due: 0.0,
                 interval: 2.0,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 2.0,
                 last_date: -2.0,
                 due: 1.0,
                 interval: 3.0,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 2.0,
                 last_date: -8.0,
                 due: -1.0,
                 interval: 7.0,
-                ..Default::default()
+                lapses: 0,
             },
         ];
         let SimulationResult {
@@ -1703,14 +1660,15 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_suspend_on_lapse_count() -> Result<()> {
+    fn simulate_suspend_on_lapse_count() -> Result<()> {
         let cards = vec![Card {
+            id: 0,
             difficulty: 10.0,
             stability: f32::EPSILON,
             last_date: -5.0,
             due: 0.0,
             interval: 5.0,
-            ..Default::default()
+            lapses: 0,
         }];
 
         let config = SimulatorConfig {
@@ -1732,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_learn_limit() -> Result<()> {
+    fn simulate_with_learn_limit() -> Result<()> {
         let config = SimulatorConfig {
             learn_limit: 3,
             review_limit: 10,
@@ -1742,12 +1700,13 @@ mod tests {
 
         let cards = vec![
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 5.0,
                 last_date: -5.0,
                 due: 0.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0
             };
             9
         ];
@@ -1762,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_new_affects_review_limit() -> Result<()> {
+    fn simulate_with_new_affects_review_limit() -> Result<()> {
         let config = SimulatorConfig {
             learn_limit: 3,
             review_limit: 10,
@@ -1774,12 +1733,13 @@ mod tests {
 
         let cards = vec![
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 500.0,
                 last_date: -5.0,
                 due: 0.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0
             };
             9
         ];
@@ -1794,7 +1754,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_learn_review_limit() -> Result<()> {
+    fn simulate_with_learn_review_limit() -> Result<()> {
         let config = SimulatorConfig {
             learn_span: 30,
             learn_limit: 60,
@@ -1822,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_max_ivl() -> Result<()> {
+    fn simulate_with_max_ivl() -> Result<()> {
         let config = SimulatorConfig {
             max_ivl: 100.0,
             ..Default::default()
@@ -1839,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_zero_cards() -> Result<()> {
+    fn simulate_with_zero_cards() -> Result<()> {
         let config = SimulatorConfig {
             deck_size: 0,
             ..Default::default()
@@ -1850,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_returns_cards() -> Result<()> {
+    fn simulate_returns_cards() -> Result<()> {
         let w = DEFAULT_PARAMETERS;
 
         let config = SimulatorConfig {
@@ -1876,27 +1836,29 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_existing_cards_with_wrong_deck_size() -> Result<()> {
+    fn simulate_with_existing_cards_with_wrong_deck_size() -> Result<()> {
         let config = SimulatorConfig {
             deck_size: 1,
             ..Default::default()
         };
         let cards = vec![
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 5.0,
                 last_date: -5.0,
                 due: 0.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
+                id: 0,
+                difficulty: 5.0,
                 stability: 2.0,
                 last_date: -2.0,
                 due: 0.0,
                 interval: 2.0,
                 lapses: 0,
-                ..Default::default()
             },
         ];
         let results = simulate(&config, &DEFAULT_PARAMETERS, 0.9, None, Some(cards));
@@ -1905,7 +1867,7 @@ mod tests {
     }
 
     #[test]
-    fn test_learn_does_not_affect_correct_count() -> Result<()> {
+    fn learn_does_not_affect_correct_count() -> Result<()> {
         let mut w = DEFAULT_PARAMETERS;
         w[3] = 10000.;
 
@@ -1918,12 +1880,13 @@ mod tests {
 
         let cards = vec![
             Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: f32::INFINITY,
                 last_date: -5.0,
                 due: 1.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0,
             };
             5
         ];
@@ -1942,7 +1905,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_post_scheduling_fn() -> Result<()> {
+    fn simulate_with_post_scheduling_fn() -> Result<()> {
         let config = SimulatorConfig {
             deck_size: 10,
             learn_span: 10,
@@ -1958,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn test_simulate_with_review_priority_fn() -> Result<()> {
+    fn simulate_with_review_priority_fn() -> Result<()> {
         fn calc_cost_per_memorization(
             memorized_cnt_per_day: &Parameters,
             cost_per_day: &Parameters,
@@ -2001,44 +1964,57 @@ mod tests {
         run_test!(None, 69.28404)?;
         println!("High difficulty cards reviewed first.");
         run_test!(
-            wrap!(|card: &Card| -(card.difficulty * 100.0) as i32),
+            wrap!(|card: &Card, _w: &Parameters| -(card.difficulty * 100.0) as i32),
             74.6778
         )?;
         println!("Low retrievability cards reviewed first.");
         run_test!(
-            wrap!(|card: &Card| (card.retrievability() * 1000.0) as i32),
+            wrap!(|card: &Card, w: &Parameters| (card.retrievability(w) * 1000.0) as i32),
             74.90477
         )?;
         println!("High retrievability cards reviewed first.");
         run_test!(
-            wrap!(|card: &Card| -(card.retrievability() * 1000.0) as i32),
+            wrap!(|card: &Card, w: &Parameters| -(card.retrievability(w) * 1000.0) as i32),
             69.74799
         )?;
         println!("Low stability cards reviewed first.");
         run_test!(
-            wrap!(|card: &Card| (card.stability * 100.0) as i32),
+            wrap!(|card: &Card, _w: &Parameters| (card.stability * 100.0) as i32),
             74.361115
         )?;
         println!("High stability cards reviewed first.");
         run_test!(
-            wrap!(|card: &Card| -(card.stability * 100.0) as i32),
+            wrap!(|card: &Card, _w: &Parameters| -(card.stability * 100.0) as i32),
             68.68905
         )?;
         println!("Long interval cards reviewed first.");
-        run_test!(wrap!(|card: &Card| -card.interval as i32), 69.376434)?;
+        run_test!(
+            wrap!(|card: &Card, _w: &Parameters| -card.interval as i32),
+            69.376434
+        )?;
         println!("Short interval cards reviewed first.");
-        run_test!(wrap!(|card: &Card| card.interval as i32), 74.64231)?;
+        run_test!(
+            wrap!(|card: &Card, _w: &Parameters| card.interval as i32),
+            74.64231
+        )?;
         println!("Early scheduled due cards reviewed first.");
-        run_test!(wrap!(|card: &Card| card.scheduled_due() as i32), 70.820175)?;
+        run_test!(
+            wrap!(|card: &Card, _w: &Parameters| card.scheduled_due() as i32),
+            70.820175
+        )?;
         println!("Late scheduled due cards reviewed first.");
-        run_test!(wrap!(|card: &Card| -card.scheduled_due() as i32), 71.20782)?;
+        run_test!(
+            wrap!(|card: &Card, _w: &Parameters| -card.scheduled_due() as i32),
+            71.20782
+        )?;
         Ok(())
     }
 
     #[test]
-    fn test_optimal_retention() -> Result<()> {
+    fn optimal_retention() -> Result<()> {
         let learn_span = 1000;
         let learn_limit = 10;
+        let fsrs = FSRS::new(None)?;
         let deck_size = learn_span * learn_limit;
         let config = SimulatorConfig {
             deck_size,
@@ -2047,20 +2023,24 @@ mod tests {
             learn_limit,
             ..Default::default()
         };
-        let retention_value = optimal_retention(&config, &[], |_| true, None, None).unwrap();
-        dbg!(retention_value);
+        let optimal_retention = fsrs
+            .optimal_retention(&config, &[], |_| true, None, None)
+            .unwrap();
+        dbg!(optimal_retention);
         let card = Card {
+            id: 0,
             difficulty: 5.0,
             stability: 5.0,
             last_date: -5.0,
             due: 1.0,
             interval: 5.0,
-            ..Default::default()
+            lapses: 0,
         };
-        assert!((retention_value - 0.7).abs() < 0.01);
-        optimal_retention(&config, &[1.], |_| true, None, None).unwrap_err();
+        assert!((optimal_retention - 0.7).abs() < 0.01);
+        fsrs.optimal_retention(&config, &[1.], |_| true, None, None)
+            .unwrap_err();
         // Check that the cards are passed correctly to simulate
-        optimal_retention(
+        fsrs.optimal_retention(
             &config,
             &[],
             |_| true,
@@ -2068,7 +2048,7 @@ mod tests {
             None,
         )
         .unwrap();
-        optimal_retention(
+        fsrs.optimal_retention(
             &config,
             &[],
             |_| true,
@@ -2080,9 +2060,10 @@ mod tests {
     }
 
     #[test]
-    fn test_optimal_retention_with_old_parameters() -> Result<()> {
+    fn optimal_retention_with_old_parameters() -> Result<()> {
         let learn_span = 1000;
         let learn_limit = 10;
+        let fsrs = FSRS::new(None)?;
         let config = SimulatorConfig {
             deck_size: learn_span * learn_limit,
             learn_span,
@@ -2092,13 +2073,15 @@ mod tests {
         };
         let mut param = DEFAULT_PARAMETERS[..17].to_vec();
         param.extend_from_slice(&[0.0, 0.0]);
-        let retention_value = optimal_retention(&config, &param, |_v| true, None, None).unwrap();
-        [retention_value].assert_approx_eq([0.75508595]);
+        let optimal_retention = fsrs
+            .optimal_retention(&config, &param, |_v| true, None, None)
+            .unwrap();
+        [optimal_retention].assert_approx_eq([0.75508595]);
         Ok(())
     }
 
     #[test]
-    fn test_extract_simulator_config_from_revlog() {
+    fn extract_simulator_config_from_revlog() {
         let mut revlogs = read_collection().unwrap();
         revlogs.sort_by_cached_key(|r| (r.cid, r.id));
         let day_cutoff = 1720900800;
@@ -2154,7 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_simulator_config_without_revlog() {
+    fn extract_simulator_config_without_revlog() {
         let simulator_config = extract_simulator_config(vec![], 0, true);
         assert_eq!(simulator_config, SimulatorConfig::default());
     }
@@ -2251,13 +2234,13 @@ mod tests {
             let mut estimator = WorkloadEstimator::new(&config);
             estimator.precompute_cost_matrix(desired_retention, w);
             let card = Card {
+                id: 0,
                 difficulty: 5.0,
                 stability: 5.0,
                 last_date: -5.0,
                 due: 5.0,
                 interval: 10.0,
-                desired_retention,
-                ..Default::default()
+                lapses: 0,
             };
             let cost_dp = estimator.evaluate_in_flight_card_cost(&card, w);
             let mut costs = Vec::new();
@@ -2288,12 +2271,13 @@ mod tests {
         let existing_cards = vec![
             Card {
                 // Already introduced
+                id: 1,
                 stability: 5.0,
                 difficulty: 5.0,
                 last_date: 0.0,
                 due: 5.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
                 // New, to be learned on day 0
@@ -2303,25 +2287,27 @@ mod tests {
                 last_date: f32::NEG_INFINITY,
                 due: 0.0,
                 interval: f32::NEG_INFINITY,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
                 // Already introduced
+                id: 3,
                 stability: 5.0,
                 difficulty: 5.0,
                 last_date: 1.0,
                 due: 6.0,
                 interval: 5.0,
-                ..Default::default()
+                lapses: 0,
             },
             Card {
                 // New, to be learned on day 1
+                id: 4,
                 stability: f32::NEG_INFINITY,
                 difficulty: f32::NEG_INFINITY,
                 last_date: f32::NEG_INFINITY,
                 due: 1.0,
                 interval: f32::NEG_INFINITY,
-                ..Default::default()
+                lapses: 0,
             },
         ];
 
@@ -2351,84 +2337,6 @@ mod tests {
             vec![3, 4, 5, 6],
             "introduced_cnt_per_day mismatch"
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_per_card_desired_retention() -> Result<()> {
-        let dr_card = |dr: f32| Card {
-            difficulty: 5.0,
-            stability: 1000.0,
-            last_date: -5.0,
-            due: 0.0,
-            interval: 5.0,
-            desired_retention: dr,
-            ..Default::default()
-        };
-
-        let cards = vec![dr_card(0.8), dr_card(0.9), dr_card(0.9)];
-
-        let config = SimulatorConfig {
-            deck_size: cards.len(),
-            learn_span: 100,
-            review_rating_prob: [0.0, 1.0, 0.0], // always good
-            ..Default::default()
-        };
-
-        let result = simulate(&config, &DEFAULT_PARAMETERS, 0.9, Some(42), Some(cards))?;
-
-        let card1 = &result.cards[0];
-        let card2 = &result.cards[1];
-        let card3 = &result.cards[2];
-
-        assert!(
-            card1.interval > card2.interval,
-            "Cards with a lower desired retention should have a longer interval."
-        );
-        assert!(
-            card3.interval == card2.interval,
-            "Cards with the same desired retention should have the same interval."
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_per_card_parameters() -> Result<()> {
-        let good_card = |initial_good: f32| {
-            let mut w = DEFAULT_PARAMETERS;
-            w[2] = initial_good;
-            let parameters = Arc::new(w.to_vec());
-            Card {
-                difficulty: 5.0,
-                stability: 2e-9, // not-filtered
-                due: 0.,
-                desired_retention: 0.9,
-                parameters: parameters.clone(),
-                ..Default::default()
-            }
-        };
-
-        let cards = vec![good_card(5.), good_card(6.), good_card(7.)];
-
-        let config = SimulatorConfig {
-            deck_size: cards.len(),
-            learn_span: 1,
-            learning_step_count: 1,
-            first_rating_prob: [0.0, 0.0, 1.0, 0.0], // always good
-            ..Default::default()
-        };
-
-        let result = simulate(&config, &DEFAULT_PARAMETERS, 0.9, Some(42), Some(cards))?;
-
-        let card1 = &result.cards[0];
-        let card2 = &result.cards[1];
-        let card3 = &result.cards[2];
-
-        assert_eq!(card1.interval, 5.,);
-        assert_eq!(card2.interval, 6.,);
-        assert_eq!(card3.interval, 7.,);
 
         Ok(())
     }

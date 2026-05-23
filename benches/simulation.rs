@@ -1,6 +1,6 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use fsrs::{Card, expected_workload, expected_workload_with_existing_cards};
-use fsrs::{DEFAULT_PARAMETERS, SimulationResult, SimulatorConfig, optimal_retention, simulate};
+use fsrs::{DEFAULT_PARAMETERS, SimulationResult, SimulatorConfig, simulate};
 use fsrs::{FSRS, FSRSError};
 use rayon::iter::IntoParallelIterator;
 use rayon::iter::ParallelIterator;
@@ -28,8 +28,9 @@ pub(crate) fn parallel_simulate(config: &SimulatorConfig) -> Result<Vec<f32>, FS
         .collect()
 }
 
-pub(crate) fn bench_optimal_retention(_inf: &FSRS, config: &SimulatorConfig) -> f32 {
-    optimal_retention(config, &[], |_v| true, None, None).unwrap()
+pub(crate) fn optimal_retention(inf: &FSRS, config: &SimulatorConfig) -> f32 {
+    inf.optimal_retention(config, &[], |_v| true, None, None)
+        .unwrap()
 }
 
 pub(crate) fn run_expected_workload_for_30_retentions() {
@@ -56,7 +57,7 @@ pub(crate) fn run_expected_workload_with_10000_existing_cards() {
             last_date: 0.0,
             due: 10.0,
             interval: 10.0,
-            ..Default::default()
+            lapses: 0,
         });
     }
     black_box(
@@ -65,7 +66,7 @@ pub(crate) fn run_expected_workload_with_10000_existing_cards() {
 }
 
 pub fn criterion_benchmark(c: &mut Criterion) {
-    let fsrs = FSRS::default();
+    let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS)).unwrap();
     let config = SimulatorConfig {
         deck_size: 36500,
         learn_span: 90,
@@ -78,7 +79,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         b.iter(|| black_box(parallel_simulate(&config)))
     });
     c.bench_function("optimal_retention", |b| {
-        b.iter(|| black_box(bench_optimal_retention(&fsrs, &config)))
+        b.iter(|| black_box(optimal_retention(&fsrs, &config)))
     });
     c.bench_function("expected_workload_30_retentions", |b| {
         b.iter(run_expected_workload_for_30_retentions)

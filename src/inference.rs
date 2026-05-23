@@ -1,27 +1,25 @@
-use burn::backend::ndarray::NdArrayDevice;
-use itertools::izip;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::ops::{Add, Sub};
+
+use crate::model::{FSRS, Get, MemoryStateTensors};
+use crate::simulation::{D_MAX, D_MIN, S_MIN};
+use crate::training::ComputeParametersInput;
+use burn::nn::loss::Reduction;
+use burn::tensor::cast::ToElement;
+use burn::tensor::{Shape, Tensor, TensorData};
+use burn::{data::dataloader::batcher::Batcher, tensor::backend::Backend};
 
 use crate::dataset::{
     FSRSBatch, FSRSBatcher, constant_weighted_fsrs_items, recency_weighted_fsrs_items,
 };
 use crate::error::Result;
 use crate::model::Model;
-use crate::model::{FSRS, Get, MemoryStateTensors};
-use crate::simulation::{D_MAX, D_MIN, S_MIN};
 use crate::training::BCELoss;
-use crate::training::{self, ComputeParametersInput};
 use crate::{FSRSError, FSRSItem};
-use burn::backend::NdArray;
-use burn::nn::loss::Reduction;
 use burn::tensor::ElementConversion;
-use burn::tensor::cast::ToElement;
-use burn::tensor::{Shape, Tensor, TensorData};
-use burn::{data::dataloader::batcher::Batcher, tensor::backend::Backend};
 /// This is a slice for efficiency, but should always be 21 in length.
 pub type Parameters = [f32];
+use itertools::izip;
 
 pub const FSRS5_DEFAULT_DECAY: f32 = 0.5;
 pub const FSRS6_DEFAULT_DECAY: f32 = 0.1542;
@@ -59,21 +57,12 @@ fn infer<B: Backend>(
     (state, retrievability)
 }
 
-/// Calculate the current retrievability for a memory state.
-///
-/// # Arguments
-/// * `state` - The memory state
-/// * `days_elapsed` - Days since last review
-/// * `decay` - Decay parameter for the forgetting curve
-///
-/// # Returns
-/// The retrievability (probability of recall)
 pub fn current_retrievability(state: MemoryState, days_elapsed: f32, decay: f32) -> f32 {
     let factor = 0.9f32.powf(1.0 / -decay) - 1.0;
     (days_elapsed / state.stability * factor + 1.0).powf(-decay)
 }
 
-#[derive(Debug, PartialEq, Clone, Copy, Serialize)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub struct MemoryState {
     pub stability: f32,
     pub difficulty: f32,
@@ -88,6 +77,15 @@ impl<B: Backend> From<MemoryStateTensors<B>> for MemoryState {
     }
 }
 
+impl<B: Backend> From<MemoryState> for MemoryStateTensors<B> {
+    fn from(m: MemoryState) -> Self {
+        Self {
+            stability: Tensor::from_floats([m.stability], &B::Device::default()),
+            difficulty: Tensor::from_floats([m.difficulty], &B::Device::default()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RMatrixValue {
     predicted: f32,
@@ -98,145 +96,44 @@ struct RMatrixValue {
 
 impl<B: Backend> FSRS<B> {
     fn item_to_tensors(&self, item: &FSRSItem) -> (Tensor<B, 2>, Tensor<B, 2>) {
-        let device = self.device();
         let (time_history, rating_history) =
             item.reviews.iter().map(|r| (r.delta_t, r.rating)).unzip();
         let size = item.reviews.len();
         let time_history = Tensor::<B, 1>::from_data(
             TensorData::new(time_history, Shape { dims: vec![size] }),
-            &device,
+            &self.device(),
         )
         .unsqueeze()
         .transpose();
         let rating_history = Tensor::<B, 1>::from_data(
             TensorData::new(rating_history, Shape { dims: vec![size] }),
-            &device,
+            &self.device(),
         )
         .unsqueeze()
         .transpose();
         (time_history, rating_history)
     }
 
-    fn items_to_tensors(&self, items: &[FSRSItem]) -> (Tensor<B, 2>, Tensor<B, 2>) {
-        let pad_size = items
-            .iter()
-            .map(|x| x.reviews.len())
-            .max()
-            .expect("FSRSItem is empty");
-        let device = self.device();
-        let (time_histories, rating_histories) = items
-            .iter()
-            .map(|item| {
-                let (mut delta_t, mut rating): (Vec<_>, Vec<_>) =
-                    item.reviews.iter().map(|r| (r.delta_t, r.rating)).unzip();
-                delta_t.resize(pad_size, 0);
-                rating.resize(pad_size, 0);
-                let delta_t = Tensor::<B, 2>::from_floats(
-                    TensorData::new(
-                        delta_t,
-                        Shape {
-                            dims: vec![1, pad_size],
-                        },
-                    ),
-                    &device,
-                );
-                let rating = Tensor::<B, 2>::from_data(
-                    TensorData::new(
-                        rating,
-                        Shape {
-                            dims: vec![1, pad_size],
-                        },
-                    ),
-                    &device,
-                );
-                (delta_t, rating)
-            })
-            .unzip();
-
-        let t_historys = Tensor::cat(time_histories, 0)
-            .transpose()
-            .to_device(&device); // [seq_len, batch_size]
-        let r_historys = Tensor::cat(rating_histories, 0)
-            .transpose()
-            .to_device(&device); // [seq_len, batch_size]
-        (t_historys, r_historys)
-    }
-
     /// Calculate the current memory state for a given card's history of reviews.
     /// In the case of truncated reviews, `starting_state` can be set to the value of
     /// [FSRS::memory_state_from_sm2] for the first review (which should not be included
     /// in FSRSItem). If not provided, the card starts as new.
+    /// Parameters must have been provided when calling FSRS::new().
     pub fn memory_state(
         &self,
         item: FSRSItem,
         starting_state: Option<MemoryState>,
     ) -> Result<MemoryState> {
         let (time_history, rating_history) = self.item_to_tensors(&item);
-        let starting_tensors = starting_state.map(|s| MemoryStateTensors::from_state(s));
         let state: MemoryState = self
             .model()
-            .forward(time_history, rating_history, starting_tensors)
+            .forward(time_history, rating_history, starting_state.map(Into::into))
             .into();
         if !state.stability.is_finite() || !state.difficulty.is_finite() {
             Err(FSRSError::InvalidInput)
         } else {
             Ok(state)
         }
-    }
-
-    pub fn memory_state_batch(
-        &self,
-        items: Vec<FSRSItem>,
-        starting_states: Vec<Option<MemoryState>>,
-    ) -> Result<Vec<MemoryState>> {
-        if items.is_empty() {
-            return Ok(vec![]);
-        }
-        let (time_histories, rating_histories) = self.items_to_tensors(&items);
-        let (stabilities, difficulties) = starting_states
-            .iter()
-            .map(|starting_state| {
-                if let Some(state) = starting_state {
-                    (state.stability, state.difficulty)
-                } else {
-                    (0.0, 0.0)
-                }
-            })
-            .collect::<(Vec<f32>, Vec<f32>)>();
-        let device = self.device();
-        let starting_states = MemoryStateTensors {
-            stability: Tensor::from_data(
-                TensorData::new(
-                    stabilities.clone(),
-                    Shape {
-                        dims: vec![stabilities.len()],
-                    },
-                ),
-                &device,
-            ),
-            difficulty: Tensor::from_data(
-                TensorData::new(
-                    difficulties.clone(),
-                    Shape {
-                        dims: vec![difficulties.len()],
-                    },
-                ),
-                &device,
-            ),
-        };
-        let state = self
-            .model()
-            .forward(time_histories, rating_histories, Some(starting_states));
-        let stability = state.stability.to_data().to_vec::<f32>().unwrap();
-        let difficulty = state.difficulty.to_data().to_vec::<f32>().unwrap();
-        Ok(stability
-            .into_iter()
-            .zip(difficulty)
-            .map(|(stability, difficulty)| MemoryState {
-                stability,
-                difficulty,
-            })
-            .collect())
     }
 
     pub fn historical_memory_states(
@@ -249,108 +146,28 @@ impl<B: Backend> FSRS<B> {
         if let Some(starting_state) = starting_state {
             states.push(starting_state);
         }
-        let [seq_len, batch_size] = time_history.dims();
-        let mut inner_state = if let Some(state) = starting_state {
-            MemoryStateTensors::from_state(state)
-        } else {
-            MemoryStateTensors::zeros(batch_size)
-        };
+        let [seq_len, _batch_size] = time_history.dims();
+        let mut inner_state = starting_state.map(Into::into);
         for i in 0..seq_len {
             let delta_t = time_history.get(i).squeeze(0);
             // [batch_size]
             let rating = rating_history.get(i).squeeze(0);
             // [batch_size]
-            inner_state = self.model().step(delta_t, rating, inner_state.clone(), i);
-            let state: MemoryState = inner_state.clone().into();
-            if !state.stability.is_finite() || !state.difficulty.is_finite() {
-                return Err(FSRSError::InvalidInput);
+            inner_state = Some(self.model().step(delta_t, rating, inner_state.clone()));
+            if let Some(state) = inner_state.clone() {
+                let state: MemoryState = state.into();
+                if !state.stability.is_finite() || !state.difficulty.is_finite() {
+                    return Err(FSRSError::InvalidInput);
+                }
+                states.push(state);
             }
-            states.push(state);
         }
         Ok(states)
     }
 
-    pub fn historical_memory_state_batch(
-        &self,
-        items: Vec<FSRSItem>,
-        starting_states: Option<Vec<Option<MemoryState>>>,
-    ) -> Result<Vec<Vec<MemoryState>>> {
-        let starting_states = starting_states.unwrap_or((0..items.len()).map(|_| None).collect());
-        if items.is_empty() {
-            return Ok(vec![]);
-        }
-        if items.len() != starting_states.len() {
-            return Err(FSRSError::InvalidInput);
-        }
-        let (time_histories, rating_histories) = self.items_to_tensors(&items);
-        let (stabilities, difficulties) = starting_states
-            .iter()
-            .map(|starting_state| {
-                if let Some(state) = starting_state {
-                    (state.stability, state.difficulty)
-                } else {
-                    (0.0, 0.0)
-                }
-            })
-            .collect::<(Vec<f32>, Vec<f32>)>();
-        let device = self.device();
-        let mut inner_state = MemoryStateTensors {
-            stability: Tensor::from_data(
-                TensorData::new(
-                    stabilities,
-                    Shape {
-                        dims: vec![items.len()],
-                    },
-                ),
-                &device,
-            ),
-            difficulty: Tensor::from_data(
-                TensorData::new(
-                    difficulties,
-                    Shape {
-                        dims: vec![items.len()],
-                    },
-                ),
-                &device,
-            ),
-        };
-
-        let mut results: Vec<Vec<MemoryState>> = starting_states
-            .iter()
-            .map(|s| s.map(|state| vec![state]).unwrap_or_default())
-            .collect();
-
-        let [seq_len, _batch_size] = time_histories.dims();
-
-        for i in 0..seq_len {
-            let delta_t = time_histories.get(i).squeeze(0);
-            let rating = rating_histories.get(i).squeeze(0);
-
-            inner_state = self.model().step(delta_t, rating, inner_state.clone(), i);
-
-            let stabilities = inner_state.stability.to_data().to_vec::<f32>().unwrap();
-            let difficulties = inner_state.difficulty.to_data().to_vec::<f32>().unwrap();
-
-            for (j, (stability, difficulty)) in
-                stabilities.iter().zip(difficulties.iter()).enumerate()
-            {
-                if i < items[j].reviews.len() {
-                    let state = MemoryState {
-                        stability: *stability,
-                        difficulty: *difficulty,
-                    };
-                    if !state.stability.is_finite() || !state.difficulty.is_finite() {
-                        return Err(FSRSError::InvalidInput);
-                    }
-                    results[j].push(state);
-                }
-            }
-        }
-        Ok(results)
-    }
-
     /// If a card has incomplete learning history, memory state can be approximated from
     /// current sm2 values.
+    /// Parameters must have been provided when calling FSRS::new().
     pub fn memory_state_from_sm2(
         &self,
         ease_factor: f32,
@@ -379,6 +196,7 @@ impl<B: Backend> FSRS<B> {
 
     /// Calculate the next interval for the current memory state, for rescheduling. Stability
     /// should be provided except when the card is new. Rating is ignored except when card is new.
+    /// Parameters must have been provided when calling FSRS::new().
     pub fn next_interval(
         &self,
         stability: Option<f32>,
@@ -386,38 +204,33 @@ impl<B: Backend> FSRS<B> {
         rating: u32,
     ) -> f32 {
         let model = self.model();
-        let device = self.device();
         let stability = stability.unwrap_or_else(|| {
             // get initial stability for new card
-            let rating = Tensor::from_floats([rating], &device);
+            let rating = Tensor::from_floats([rating], &self.device());
             model.init_stability(rating).into_scalar().elem()
         });
         model
             .next_interval(
-                Tensor::from_floats([stability], &device),
-                Tensor::from_floats([desired_retention], &device),
+                Tensor::from_floats([stability], &self.device()),
+                Tensor::from_floats([desired_retention], &self.device()),
             )
             .into_scalar()
             .elem()
     }
 
     /// The intervals and memory states for each answer button.
+    /// Parameters must have been provided when calling FSRS::new().
     pub fn next_states(
         &self,
         current_memory_state: Option<MemoryState>,
         desired_retention: f32,
         days_elapsed: u32,
     ) -> Result<NextStates> {
-        let device = self.device();
         let delta_t = Tensor::from_data(
             TensorData::new(vec![days_elapsed], Shape { dims: vec![1] }),
-            &device,
+            &self.device(),
         );
-        let (current_memory_state_tensors, nth) = if let Some(state) = current_memory_state {
-            (MemoryStateTensors::from_state(state), 1)
-        } else {
-            (MemoryStateTensors::zeros(1), 0)
-        };
+        let current_memory_state_tensors = current_memory_state.map(MemoryStateTensors::from);
         let model = self.model();
         let mut next_memory_states = (1..=4).map(|rating| {
             Ok({
@@ -425,10 +238,9 @@ impl<B: Backend> FSRS<B> {
                     delta_t.clone(),
                     Tensor::from_data(
                         TensorData::new(vec![rating], Shape { dims: vec![1] }),
-                        &device,
+                        &self.device(),
                     ),
                     current_memory_state_tensors.clone(),
-                    nth,
                 ));
                 if !state.stability.is_finite() || !state.difficulty.is_finite() {
                     return Err(FSRSError::InvalidInput);
@@ -441,8 +253,8 @@ impl<B: Backend> FSRS<B> {
             let memory = next_memory_states.next().unwrap()?;
             let interval = model
                 .next_interval(
-                    Tensor::from_floats([memory.stability], &device),
-                    Tensor::from_floats([desired_retention], &device),
+                    Tensor::from_floats([memory.stability], &self.device()),
+                    Tensor::from_floats([desired_retention], &self.device()),
                 )
                 .into_scalar()
                 .elem();
@@ -458,6 +270,7 @@ impl<B: Backend> FSRS<B> {
     }
 
     /// Determine how well the model and parameters predict performance.
+    /// Parameters must have been provided when calling FSRS::new().
     pub fn evaluate<F>(&self, items: Vec<FSRSItem>, mut progress: F) -> Result<ModelEvaluation>
     where
         F: FnMut(ItemProgress) -> bool,
@@ -466,8 +279,7 @@ impl<B: Backend> FSRS<B> {
             return Err(FSRSError::NotEnoughData);
         }
         let weighted_items = recency_weighted_fsrs_items(items);
-        let device = self.device();
-        let batcher = FSRSBatcher::new();
+        let batcher = FSRSBatcher::new(self.device());
         let mut all_retrievability = vec![];
         let mut all_labels = vec![];
         let mut all_weights = vec![];
@@ -479,7 +291,7 @@ impl<B: Backend> FSRS<B> {
         let mut r_matrix: HashMap<(u32, u32, u32), RMatrixValue> = HashMap::new();
 
         for chunk in weighted_items.chunks(512) {
-            let batch = batcher.batch(chunk.to_vec(), &device);
+            let batch = batcher.batch(chunk.to_vec(), &self.device());
             let (_state, retrievability) = infer::<B>(model, batch.clone());
             let pred = retrievability.clone().to_data().to_vec::<f32>().unwrap();
             let true_val = batch.labels.clone().to_data().to_vec::<i64>().unwrap();
@@ -520,6 +332,87 @@ impl<B: Backend> FSRS<B> {
         })
     }
 
+    /// Determine how well the model and parameters predict performance using time series splits.
+    /// For each split:
+    /// 1. Use training data to compute parameters
+    /// 2. Use test data to make predictions
+    /// 3. Collect all predictions
+    ///
+    /// Finally, evaluate all predictions together
+    ///
+    /// # Arguments
+    /// * `items` - The dataset to evaluate
+    /// * `progress` - A callback function to report progress
+    ///
+    /// # Returns
+    /// A ModelEvaluation containing metrics for all predictions
+    pub fn evaluate_with_time_series_splits<F>(
+        &self,
+        ComputeParametersInput {
+            train_set,
+            enable_short_term,
+            num_relearning_steps,
+            ..
+        }: ComputeParametersInput,
+        mut progress: F,
+    ) -> Result<ModelEvaluation>
+    where
+        F: FnMut(ItemProgress) -> bool,
+    {
+        if train_set.is_empty() {
+            return Err(FSRSError::NotEnoughData);
+        }
+
+        let splits = TimeSeriesSplit::split(train_set, 5);
+        let mut all_predictions = Vec::new();
+        let mut progress_info = ItemProgress {
+            current: 0,
+            total: splits.len(),
+        };
+
+        for split in splits.into_iter() {
+            // Compute parameters on training data
+            let input = ComputeParametersInput {
+                train_set: split.train_items.clone(),
+                enable_short_term,
+                num_relearning_steps,
+                progress: None,
+            };
+            let parameters = self.compute_parameters(input)?;
+
+            // Make predictions on test data
+            let predictions = batch_predict::<B>(split.test_items, &parameters)?;
+
+            // Collect predictions
+            all_predictions.extend(predictions);
+
+            progress_info.current += 1;
+            if !progress(progress_info) {
+                return Err(FSRSError::Interrupted);
+            }
+        }
+
+        // Evaluate all predictions together
+        evaluate::<B>(all_predictions)
+    }
+
+    /// How well the user is likely to remember the item after `days_elapsed` since the previous
+    /// review.
+    pub fn current_retrievability(&self, state: MemoryState, days_elapsed: u32, decay: f32) -> f32 {
+        current_retrievability(state, days_elapsed as f32, decay)
+    }
+
+    /// How well the user is likely to remember the item after `seconds_elapsed` since the previous
+    /// review.
+    pub fn current_retrievability_seconds(
+        &self,
+        state: MemoryState,
+        seconds_elapsed: u32,
+        decay: f32,
+    ) -> f32 {
+        current_retrievability(state, seconds_elapsed as f32 / 86400.0, decay)
+    }
+
     /// Returns the universal metrics for the existing and provided parameters. If the first value
     /// is smaller than the second value, the existing parameters are better than the provided ones.
     pub fn universal_metrics<F>(
@@ -535,8 +428,7 @@ impl<B: Backend> FSRS<B> {
             return Err(FSRSError::NotEnoughData);
         }
         let weighted_items = constant_weighted_fsrs_items(items);
-        let device = self.device();
-        let batcher = FSRSBatcher::new();
+        let batcher = FSRSBatcher::new(self.device());
         let mut all_predictions_self = vec![];
         let mut all_predictions_other = vec![];
         let mut all_true_val = vec![];
@@ -545,10 +437,10 @@ impl<B: Backend> FSRS<B> {
             total: weighted_items.len(),
         };
         let model_self = self.model();
-        let fsrs_other = Self::new_with_backend(parameters, &device)?;
+        let fsrs_other = Self::new_with_backend(Some(parameters), self.device())?;
         let model_other = fsrs_other.model();
         for chunk in weighted_items.chunks(512) {
-            let batch = batcher.batch(chunk.to_vec(), &device);
+            let batch = batcher.batch(chunk.to_vec(), &self.device());
 
             let (_state, retrievability) = infer::<B>(model_self, batch.clone());
             let pred = retrievability.clone().to_data().to_vec::<f32>().unwrap();
@@ -590,24 +482,29 @@ pub struct PredictedFSRSItem {
 /// # Arguments
 /// * `items` - The dataset to predict
 /// * `parameters` - The model parameters to use for prediction
+/// * `progress` - A callback function to report progress
 ///
 /// # Returns
 /// A vector of PredictedFSRSItem containing the original items and their predicted retrievability
-fn batch_predict(items: Vec<FSRSItem>, parameters: &[f32]) -> Result<Vec<PredictedFSRSItem>> {
+fn batch_predict<B: Backend>(
+    items: Vec<FSRSItem>,
+    parameters: &[f32],
+) -> Result<Vec<PredictedFSRSItem>>
+where
+{
     if items.is_empty() {
         return Err(FSRSError::NotEnoughData);
     }
     let weighted_items = constant_weighted_fsrs_items(items);
-    let device = NdArrayDevice::Cpu;
-    let batcher = FSRSBatcher::new();
+    let batcher = FSRSBatcher::new(B::Device::default());
 
-    let fsrs = FSRS::new(parameters)?;
+    let fsrs = FSRS::<B>::new_with_backend(Some(parameters), B::Device::default())?;
     let model = fsrs.model();
     let mut predicted_items = Vec::with_capacity(weighted_items.len());
 
     for chunk in weighted_items.chunks(512) {
-        let batch = batcher.batch(chunk.to_vec(), &device);
-        let (_state, retrievability) = infer::<NdArray>(model, batch.clone());
+        let batch = batcher.batch(chunk.to_vec(), &B::Device::default());
+        let (_state, retrievability) = infer::<B>(model, batch.clone());
         let pred = retrievability.to_data().to_vec::<f32>().unwrap();
 
         for (weighted_item, p) in chunk.iter().zip(pred) {
@@ -625,10 +522,11 @@ fn batch_predict(items: Vec<FSRSItem>, parameters: &[f32]) -> Result<Vec<Predict
 ///
 /// # Arguments
 /// * `predicted_items` - The items with their predicted retrievability values
+/// * `progress` - A callback function to report progress
 ///
 /// # Returns
 /// A ModelEvaluation containing log loss and RMSE metrics
-fn evaluate(predicted_items: Vec<PredictedFSRSItem>) -> Result<ModelEvaluation> {
+fn evaluate<B: Backend>(predicted_items: Vec<PredictedFSRSItem>) -> Result<ModelEvaluation> {
     if predicted_items.is_empty() {
         return Err(FSRSError::NotEnoughData);
     }
@@ -657,7 +555,6 @@ fn evaluate(predicted_items: Vec<PredictedFSRSItem>) -> Result<ModelEvaluation> 
         / r_matrix.values().map(|v| v.weight).sum::<f32>())
     .sqrt();
 
-    let device = NdArrayDevice::Cpu;
     let all_labels = Tensor::from_data(
         TensorData::new(
             all_labels.clone(),
@@ -665,17 +562,17 @@ fn evaluate(predicted_items: Vec<PredictedFSRSItem>) -> Result<ModelEvaluation> 
                 dims: vec![all_labels.len()],
             },
         ),
-        &device,
+        &B::Device::default(),
     );
-    let all_weights = Tensor::ones(all_labels.shape(), &device);
-    let all_retrievability: Tensor<NdArray, 1> = Tensor::from_data(
+    let all_weights = Tensor::ones(all_labels.shape(), &B::Device::default());
+    let all_retrievability: Tensor<B, 1> = Tensor::from_data(
         TensorData::new(
             predicted_items.iter().map(|p| p.retrievability).collect(),
             Shape {
                 dims: vec![predicted_items.len()],
             },
         ),
-        &device,
+        &B::Device::default(),
     );
 
     let loss = BCELoss::new().forward(all_retrievability, all_labels, all_weights, Reduction::Auto);
@@ -691,7 +588,7 @@ pub struct ModelEvaluation {
     pub rmse_bins: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NextStates {
     pub again: ItemState,
     pub hard: ItemState,
@@ -699,7 +596,7 @@ pub struct NextStates {
     pub easy: ItemState,
 }
 
-#[derive(Debug, PartialEq, Clone, Serialize)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct ItemState {
     pub memory: MemoryState,
     pub interval: f32,
@@ -765,75 +662,13 @@ impl TimeSeriesSplit {
             .collect()
     }
 }
-/// Get a binned index for comparison calculations
+
 fn get_bin(x: f32, bins: i32) -> i32 {
     let log_base = (bins.add(1) as f32).ln();
     let binned_x = (x * log_base).exp().floor().sub(1.0);
     (binned_x as i32).clamp(0, bins - 1)
 }
 
-/// Evaluates the model using time series cross-validation.
-///
-/// This function performs time series cross-validation by splitting the dataset into training
-/// and testing sets based on time order. It trains the model on each training set and evaluates
-/// it on the corresponding test set.
-///
-/// # Arguments
-/// * `input` - Input parameters including the dataset and configuration
-/// * `progress` - A function to report progress
-///
-/// # Returns
-/// A `Result<ModelEvaluation>` containing the evaluation metrics
-pub fn evaluate_with_time_series_splits<F>(
-    ComputeParametersInput {
-        train_set,
-        enable_short_term,
-        num_relearning_steps,
-        ..
-    }: ComputeParametersInput,
-    mut progress: F,
-) -> Result<ModelEvaluation>
-where
-    F: FnMut(ItemProgress) -> bool,
-{
-    if train_set.is_empty() {
-        return Err(FSRSError::NotEnoughData);
-    }
-
-    let splits = TimeSeriesSplit::split(train_set, 5);
-    let mut all_predictions = Vec::new();
-    let mut progress_info = ItemProgress {
-        current: 0,
-        total: splits.len(),
-    };
-
-    for split in splits.into_iter() {
-        // Compute parameters on training data
-        let input = ComputeParametersInput {
-            train_set: split.train_items.clone(),
-            enable_short_term,
-            num_relearning_steps,
-            progress: None,
-        };
-        let parameters = training::compute_parameters(input)?;
-
-        // Make predictions on test data
-        let predictions = batch_predict(split.test_items, &parameters)?;
-
-        // Collect predictions
-        all_predictions.extend(predictions);
-
-        progress_info.current += 1;
-        if !progress(progress_info) {
-            return Err(FSRSError::Interrupted);
-        }
-    }
-
-    // Evaluate all predictions together
-    evaluate(all_predictions)
-}
-
-/// Measure model performance in bins
 fn measure_a_by_b(pred_a: &[f32], pred_b: &[f32], true_val: &[f32]) -> f32 {
     let mut groups = HashMap::new();
     izip!(pred_a, pred_b, true_val).for_each(|(a, b, t)| {
@@ -859,8 +694,8 @@ fn measure_a_by_b(pred_a: &[f32], pred_b: &[f32], true_val: &[f32]) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        FSRSReview, convertor_tests::anki21_sample_file_converted_to_fsrs, current_retrievability,
-        dataset::filter_outlier, test_helpers::TestHelper,
+        FSRSReview, convertor_tests::anki21_sample_file_converted_to_fsrs, dataset::filter_outlier,
+        test_helpers::TestHelper,
     };
 
     static PARAMETERS: &[f32] = &[
@@ -926,7 +761,7 @@ mod tests {
                 },
             ],
         };
-        let fsrs = FSRS::new(PARAMETERS)?;
+        let fsrs = FSRS::new(Some(PARAMETERS))?;
         assert_eq!(
             fsrs.memory_state(item, None).unwrap(),
             MemoryState {
@@ -957,7 +792,7 @@ mod tests {
 
     fn assert_memory_state(w: &[f32], expected_stability: f32, expected_difficulty: f32) {
         let desired_retention = 0.9;
-        let fsrs = FSRS::new(w).unwrap();
+        let fsrs = FSRS::new(Some(w)).unwrap();
         let ratings: [u32; 6] = [1, 3, 3, 3, 3, 3];
         let intervals: [u32; 6] = [0, 0, 1, 3, 8, 21];
 
@@ -1007,7 +842,7 @@ mod tests {
 
     #[test]
     fn test_next_interval() {
-        let fsrs = FSRS::default();
+        let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS)).unwrap();
         let desired_retentions = (1..=10).map(|i| i as f32 / 10.0).collect::<Vec<_>>();
         let intervals = desired_retentions
             .iter()
@@ -1026,7 +861,7 @@ mod tests {
             filter_outlier(dataset_for_initialization, trainset);
         let items = [dataset_for_initialization, trainset].concat();
 
-        let fsrs = FSRS::new(&[
+        let fsrs = FSRS::new(Some(&[
             0.335561,
             1.6840581,
             5.166598,
@@ -1048,17 +883,17 @@ mod tests {
             0.09714265,
             0.106824234,
             0.20447432,
-        ])?;
+        ]))?;
         let metrics = fsrs.evaluate(items.clone(), |_| true).unwrap();
 
         [metrics.log_loss, metrics.rmse_bins].assert_approx_eq([0.20580745, 0.026005825]);
 
-        let fsrs = FSRS::default();
+        let fsrs = FSRS::new(Some(&[]))?;
         let metrics = fsrs.evaluate(items.clone(), |_| true).unwrap();
 
         [metrics.log_loss, metrics.rmse_bins].assert_approx_eq([0.20967911, 0.030774858]);
 
-        let fsrs = FSRS::new(PARAMETERS)?;
+        let fsrs = FSRS::new(Some(PARAMETERS))?;
         let metrics = fsrs.evaluate(items.clone(), |_| true).unwrap();
 
         [metrics.log_loss, metrics.rmse_bins].assert_approx_eq([0.208_657_4, 0.030_946_612]);
@@ -1098,178 +933,6 @@ mod tests {
     }
 
     #[test]
-    fn test_memory_state_batch() -> Result<()> {
-        let fsrs = FSRS::new(PARAMETERS)?;
-
-        let items = vec![
-            FSRSItem {
-                reviews: vec![
-                    FSRSReview {
-                        rating: 1,
-                        delta_t: 0,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 1,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 3,
-                    },
-                ],
-            },
-            FSRSItem {
-                reviews: vec![
-                    FSRSReview {
-                        rating: 1,
-                        delta_t: 0,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 1,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 3,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 8,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 21,
-                    },
-                ],
-            },
-            FSRSItem {
-                reviews: vec![
-                    FSRSReview {
-                        rating: 2,
-                        delta_t: 0,
-                    },
-                    FSRSReview {
-                        rating: 4,
-                        delta_t: 1,
-                    },
-                    FSRSReview {
-                        rating: 2,
-                        delta_t: 2,
-                    },
-                ],
-            },
-        ];
-
-        // Test with no starting states (all None)
-        let starting_states = vec![None, None, None];
-        let batch_results = fsrs.memory_state_batch(items.clone(), starting_states)?;
-
-        // Compare with individual memory_state calls
-        let individual_results: Vec<MemoryState> = items
-            .iter()
-            .map(|item| fsrs.memory_state(item.clone(), None).unwrap())
-            .collect();
-
-        // Verify that batch results match individual results
-        assert_eq!(batch_results.len(), individual_results.len());
-        for (batch_result, individual_result) in batch_results.iter().zip(individual_results.iter())
-        {
-            assert_eq!(batch_result, individual_result);
-        }
-
-        // Test with some starting states
-        let starting_states = vec![
-            Some(MemoryState {
-                stability: 5.0,
-                difficulty: 6.0,
-            }),
-            None,
-            Some(MemoryState {
-                stability: 10.0,
-                difficulty: 7.0,
-            }),
-        ];
-        let batch_results_with_starting =
-            fsrs.memory_state_batch(items.clone(), starting_states.clone())?;
-
-        // Compare with individual calls using starting states
-        let individual_results_with_starting: Vec<MemoryState> = items
-            .iter()
-            .zip(starting_states.iter())
-            .map(|(item, starting_state)| fsrs.memory_state(item.clone(), *starting_state).unwrap())
-            .collect();
-
-        // Verify that batch results match individual results
-        assert_eq!(
-            batch_results_with_starting.len(),
-            individual_results_with_starting.len()
-        );
-        for (batch_result, individual_result) in batch_results_with_starting
-            .iter()
-            .zip(individual_results_with_starting.iter())
-        {
-            assert_eq!(batch_result, individual_result);
-        }
-
-        // Test with empty items list
-        let empty_result = fsrs.memory_state_batch(vec![], vec![])?;
-        assert_eq!(empty_result.len(), 0);
-
-        // Test with single item
-        let single_item = vec![items[0].clone()];
-        let single_starting = vec![None];
-        let single_batch_result =
-            fsrs.memory_state_batch(single_item.clone(), single_starting.clone())?;
-        let single_individual_result =
-            fsrs.memory_state(single_item[0].clone(), single_starting[0])?;
-
-        assert_eq!(single_batch_result.len(), 1);
-        assert_eq!(single_batch_result[0], single_individual_result);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_historical_memory_state_batch() -> Result<()> {
-        let fsrs = FSRS::new(PARAMETERS)?;
-
-        let items = vec![
-            FSRSItem {
-                reviews: vec![
-                    FSRSReview {
-                        rating: 1,
-                        delta_t: 0,
-                    },
-                    FSRSReview {
-                        rating: 3,
-                        delta_t: 1,
-                    },
-                ],
-            },
-            FSRSItem {
-                reviews: vec![FSRSReview {
-                    rating: 2,
-                    delta_t: 0,
-                }],
-            },
-        ];
-
-        let batch_results = fsrs.historical_memory_state_batch(items.clone(), None)?;
-
-        assert_eq!(batch_results.len(), 2);
-        assert_eq!(batch_results[0].len(), 2);
-        assert_eq!(batch_results[1].len(), 1);
-
-        let individual_result_0 = fsrs.historical_memory_states(items[0].clone(), None)?;
-        let individual_result_1 = fsrs.historical_memory_states(items[1].clone(), None)?;
-
-        assert_eq!(batch_results[0], individual_result_0);
-        assert_eq!(batch_results[1], individual_result_1);
-
-        Ok(())
-    }
-
-    #[test]
     fn test_evaluate_with_time_series_splits() -> Result<()> {
         let items = anki21_sample_file_converted_to_fsrs();
         let (mut dataset_for_initialization, mut trainset): (Vec<FSRSItem>, Vec<FSRSItem>) = items
@@ -1285,11 +948,14 @@ mod tests {
             num_relearning_steps: None,
         };
 
-        let metrics = evaluate_with_time_series_splits(input.clone(), |_| true).unwrap();
+        let fsrs = FSRS::new(None)?;
+        let metrics = fsrs
+            .evaluate_with_time_series_splits(input.clone(), |_| true)
+            .unwrap();
 
         [metrics.log_loss, metrics.rmse_bins].assert_approx_eq([0.19692886, 0.025453836]);
 
-        let result = evaluate_with_time_series_splits(
+        let result = fsrs.evaluate_with_time_series_splits(
             ComputeParametersInput {
                 train_set: items[..5].to_vec(),
                 progress: None,
@@ -1303,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn test_next_states() -> Result<()> {
+    fn next_states() -> Result<()> {
         let item = FSRSItem {
             reviews: vec![
                 FSRSReview {
@@ -1324,7 +990,7 @@ mod tests {
                 },
             ],
         };
-        let fsrs = FSRS::new(PARAMETERS)?;
+        let fsrs = FSRS::new(Some(PARAMETERS))?;
         let state = fsrs.memory_state(item, None).unwrap();
         assert_eq!(
             fsrs.next_states(Some(state), 0.9, 21).unwrap(),
@@ -1365,8 +1031,8 @@ mod tests {
 
     #[test]
     #[ignore = "just for exploration"]
-    fn test_short_term_stability() -> Result<()> {
-        let fsrs = FSRS::default();
+    fn short_term_stability() -> Result<()> {
+        let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS))?;
         let mut state = MemoryState {
             stability: 1.0,
             difficulty: 5.0,
@@ -1384,8 +1050,8 @@ mod tests {
 
     #[test]
     #[ignore = "just for exploration"]
-    fn test_good_again_loop_during_the_same_day() -> Result<()> {
-        let fsrs = FSRS::default();
+    fn good_again_loop_during_the_same_day() -> Result<()> {
+        let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS))?;
         let mut state = MemoryState {
             stability: 1.0,
             difficulty: 5.0,
@@ -1404,8 +1070,8 @@ mod tests {
 
     #[test]
     #[ignore = "just for exploration"]
-    fn test_stability_after_same_day_review_less_than_next_day_review() -> Result<()> {
-        let fsrs = FSRS::default();
+    fn stability_after_same_day_review_less_than_next_day_review() -> Result<()> {
+        let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS))?;
         let state = MemoryState {
             stability: 10.0,
             difficulty: 5.0,
@@ -1422,8 +1088,8 @@ mod tests {
 
     #[test]
     #[ignore = "just for exploration"]
-    fn test_init_stability_after_same_day_review_hard_vs_good_vs_easy() -> Result<()> {
-        let fsrs = FSRS::default();
+    fn init_stability_after_same_day_review_hard_vs_good_vs_easy() -> Result<()> {
+        let fsrs = FSRS::new(Some(&DEFAULT_PARAMETERS))?;
         let item = FSRSItem {
             reviews: vec![
                 FSRSReview {
@@ -1468,20 +1134,44 @@ mod tests {
     }
 
     #[test]
-    fn test_current_retrievability() {
+    fn current_retrievability() {
+        let fsrs = FSRS::new(None).unwrap();
         let state = MemoryState {
             stability: 1.0,
             difficulty: 5.0,
         };
-        assert_eq!(current_retrievability(state, 0.0, 0.2), 1.0);
-        assert_eq!(current_retrievability(state, 1.0, 0.2), 0.9);
-        assert_eq!(current_retrievability(state, 2.0, 0.2), 0.84028935);
-        assert_eq!(current_retrievability(state, 3.0, 0.2), 0.7985001);
+        assert_eq!(fsrs.current_retrievability(state, 0, 0.2), 1.0);
+        assert_eq!(fsrs.current_retrievability(state, 1, 0.2), 0.9);
+        assert_eq!(fsrs.current_retrievability(state, 2, 0.2), 0.84028935);
+        assert_eq!(fsrs.current_retrievability(state, 3, 0.2), 0.7985001);
     }
 
     #[test]
-    fn test_memory_from_sm2() -> Result<()> {
-        let fsrs = FSRS::default();
+    fn current_retrievability_seconds() {
+        let fsrs = FSRS::new(None).unwrap();
+        let state = MemoryState {
+            stability: 1.0,
+            difficulty: 5.0,
+        };
+        assert_eq!(fsrs.current_retrievability_seconds(state, 0, 0.2), 1.0);
+        assert_eq!(
+            fsrs.current_retrievability_seconds(state, 1, 0.2),
+            0.9999984
+        );
+        assert_eq!(
+            fsrs.current_retrievability_seconds(state, 60, 0.2),
+            0.9999037
+        );
+        assert_eq!(
+            fsrs.current_retrievability_seconds(state, 3600, 0.2),
+            0.9943189
+        );
+        assert_eq!(fsrs.current_retrievability_seconds(state, 86400, 0.2), 0.9);
+    }
+
+    #[test]
+    fn memory_from_sm2() -> Result<()> {
+        let fsrs = FSRS::new(Some(&[]))?;
         let memory_state = fsrs.memory_state_from_sm2(2.5, 10.0, 0.9).unwrap();
 
         [memory_state.stability, memory_state.difficulty].assert_approx_eq([10.0, 6.9140563]);

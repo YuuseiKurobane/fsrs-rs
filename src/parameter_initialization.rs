@@ -12,7 +12,7 @@ static R_S0_DEFAULT_ARRAY: &[(u32, f32); 4] = &[
     (4, DEFAULT_PARAMETERS[3]),
 ];
 
-pub(crate) fn initialize_stability_parameters(
+pub fn initialize_stability_parameters(
     fsrs_items: Vec<FSRSItem>,
     average_recall: f32,
 ) -> Result<([f32; 4], HashMap<u32, u32>)> {
@@ -119,7 +119,7 @@ fn loss(
     logloss + l1
 }
 
-pub(crate) const INIT_S_MAX: f32 = 100.0;
+pub(crate) const INIT_S_MAX: f32 = 1000.0;
 
 fn search_parameters(
     mut dataset_for_initialization: HashMap<FirstRating, Vec<AverageRecall>>,
