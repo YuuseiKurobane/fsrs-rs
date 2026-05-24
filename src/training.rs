@@ -26,6 +26,8 @@ use log::info;
 
 use std::sync::{Arc, Mutex};
 
+pub const DEFAULT_OPTIMIZATION_EPOCHS: usize = 5;
+
 static PARAMS_STDDEV: [f32; 21] = [
     6.43, 9.66, 17.58, 27.85, 0.57, 0.28, 0.6, 0.12, 0.39, 0.18, 0.33, 0.3, 0.09, 0.16, 0.57, 0.25,
     1.03, 0.31, 0.32, 0.14, 0.27,
@@ -239,6 +241,8 @@ pub struct ComputeParametersInput {
     pub enable_short_term: bool,
     /// Number of relearning steps
     pub num_relearning_steps: Option<usize>,
+    /// Number of epochs to use during optimization
+    pub optimization_epochs: Option<usize>,
 }
 
 impl Default for ComputeParametersInput {
@@ -248,6 +252,7 @@ impl Default for ComputeParametersInput {
             progress: None,
             enable_short_term: true,
             num_relearning_steps: None,
+            optimization_epochs: None,
         }
     }
 }
@@ -261,6 +266,7 @@ impl<B: Backend> FSRS<B> {
             progress,
             enable_short_term,
             num_relearning_steps,
+            optimization_epochs,
             ..
         }: ComputeParametersInput,
     ) -> Result<Vec<f32>> {
@@ -294,7 +300,12 @@ impl<B: Backend> FSRS<B> {
             finish_progress();
             return Ok(initialized_parameters);
         }
-        let config = TrainingConfig::new(
+        let optimization_epochs = optimization_epochs.unwrap_or(DEFAULT_OPTIMIZATION_EPOCHS);
+        if optimization_epochs == 0 {
+            finish_progress();
+            return Ok(initialized_parameters);
+        }
+        let mut config = TrainingConfig::new(
             ModelConfig {
                 freeze_initial_stability: !enable_short_term,
                 initial_stability: Some(initial_stability),
@@ -303,6 +314,7 @@ impl<B: Backend> FSRS<B> {
             },
             AdamConfig::new().with_epsilon(1e-8),
         );
+        config.num_epochs = optimization_epochs;
         let mut weighted_train_set = recency_weighted_fsrs_items(train_set);
         weighted_train_set.retain(|item| item.item.reviews.len() <= config.max_seq_len);
 
@@ -363,6 +375,7 @@ impl<B: Backend> FSRS<B> {
             train_set,
             enable_short_term,
             num_relearning_steps,
+            optimization_epochs,
             ..
         }: ComputeParametersInput,
     ) -> Vec<f32> {
@@ -375,7 +388,14 @@ impl<B: Backend> FSRS<B> {
             initialize_stability_parameters(dataset_for_initialization, average_recall)
                 .unwrap()
                 .0;
-        let config = TrainingConfig::new(
+        let optimization_epochs = optimization_epochs.unwrap_or(DEFAULT_OPTIMIZATION_EPOCHS);
+        if optimization_epochs == 0 {
+            return initial_stability
+                .into_iter()
+                .chain(DEFAULT_PARAMETERS[4..].iter().copied())
+                .collect();
+        }
+        let mut config = TrainingConfig::new(
             ModelConfig {
                 freeze_initial_stability: !enable_short_term,
                 initial_stability: Some(initial_stability),
@@ -384,6 +404,7 @@ impl<B: Backend> FSRS<B> {
             },
             AdamConfig::new().with_epsilon(1e-8),
         );
+        config.num_epochs = optimization_epochs;
         let mut weighted_train_set = recency_weighted_fsrs_items(train_set);
         weighted_train_set.retain(|item| item.item.reviews.len() <= config.max_seq_len);
         let model = train::<Autodiff<B>>(
@@ -856,6 +877,7 @@ mod tests {
                         progress: progress2,
                         enable_short_term,
                         num_relearning_steps: None,
+                        optimization_epochs: None,
                     })
                     .unwrap();
                 dbg!(&parameters);

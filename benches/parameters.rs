@@ -235,6 +235,7 @@ fn benchmark_evaluate_with_time_series_splits(c: &mut Criterion) {
         progress: None,
         enable_short_term: true,    // Default/typical value
         num_relearning_steps: None, // Default/typical value
+        optimization_epochs: None,  // Default/typical value
     };
 
     let mut group = c.benchmark_group("parameters");
@@ -258,6 +259,7 @@ fn benchmark_compute_parameters(c: &mut Criterion) {
         progress: None,
         enable_short_term: true,    // Default/typical value
         num_relearning_steps: None, // Default/typical value
+        optimization_epochs: None,  // Default/typical value
     };
 
     let mut group = c.benchmark_group("parameters");

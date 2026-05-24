@@ -457,6 +457,7 @@ impl<B: Backend> FSRS<B> {
             train_set,
             enable_short_term,
             num_relearning_steps,
+            optimization_epochs,
             ..
         }: ComputeParametersInput,
         mut progress: F,
@@ -481,6 +482,7 @@ impl<B: Backend> FSRS<B> {
                 train_set: split.train_items.clone(),
                 enable_short_term,
                 num_relearning_steps,
+                optimization_epochs,
                 progress: None,
             };
             let parameters = self.compute_parameters(input)?;
@@ -1183,6 +1185,7 @@ mod tests {
             progress: None,
             enable_short_term: true,
             num_relearning_steps: None,
+            optimization_epochs: None,
         };
 
         let fsrs = FSRS::new(None)?;
@@ -1198,6 +1201,7 @@ mod tests {
                 progress: None,
                 enable_short_term: true,
                 num_relearning_steps: None,
+                optimization_epochs: None,
             },
             |_| true,
         );
